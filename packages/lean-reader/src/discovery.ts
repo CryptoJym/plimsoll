@@ -7,12 +7,13 @@ import { grokFile } from './grok.js';
 
 // At most four outstanding metadata reads. libuv retains its native pool limit
 // (including any explicit UV_THREADPOOL_SIZE); no worker or daemon is launched.
-async function files(root: string, visited: Set<string>, since: number, tool: Tool, home: string): Promise<SourceFile[]> {
-  if (tool === 'grok' && protectedPath(root, home)) return [];
+// Append once per file into a root-local array, in sorted traversal order.
+async function files(root: string, visited: Set<string>, since: number, tool: Tool, home: string, result: SourceFile[] = []): Promise<SourceFile[]> {
+  if (tool === 'grok' && protectedPath(root, home)) return result;
   const entries: { name: string; directory?: string; source?: SourceFile }[] = [];
   try {
     const stat = await fs.promises.stat(root), key = `${stat.dev}:${stat.ino}`;
-    if (visited.has(key)) return [];
+    if (visited.has(key)) return result;
     visited.add(key);
     const directory = fs.opendirSync(root);
     let pending: Promise<void>[] = [];
@@ -42,10 +43,9 @@ async function files(root: string, visited: Set<string>, since: number, tool: To
       await Promise.allSettled(pending); directory.closeSync();
     }
     entries.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw new Error('source_unreadable'); }
-  const result: SourceFile[] = [];
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return result; throw new Error('source_unreadable'); }
   for (const entry of entries) {
-    if (entry.directory) result.push(...await files(entry.directory, visited, since, tool, home));
+    if (entry.directory) await files(entry.directory, visited, since, tool, home, result);
     else result.push(entry.source!);
   }
   return result;
