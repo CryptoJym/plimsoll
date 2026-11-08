@@ -101,8 +101,8 @@ function* files(root: string, visited: Set<string>, since: number, tool: Tool, h
       let entry;
       while ((entry = directory.readSync())) {
         const file = path.join(root, entry.name);
-        if (protectedPath(file, home)) continue;
         if (tool === 'grok' && (!entry.isDirectory() && !entry.isSymbolicLink() && entry.name !== 'updates.jsonl')) continue;
+        if (protectedPath(file, home)) continue;
         if (entry.isDirectory()) entries.push({ name: entry.name, directory: file });
         else if (entry.isSymbolicLink()) {
           try {

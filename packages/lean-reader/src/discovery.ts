@@ -24,7 +24,7 @@ async function files(root: string, visited: Set<string>, since: number, tool: To
       let entry;
       while ((entry = directory.readSync())) {
         const name = entry.name, file = path.join(root, name), symlink = entry.isSymbolicLink();
-        if (tool === 'grok' && (protectedPath(file, home) || (!entry.isDirectory() && !symlink && name !== 'updates.jsonl'))) continue;
+        if (tool === 'grok' && ((!entry.isDirectory() && !symlink && name !== 'updates.jsonl') || protectedPath(file, home))) continue;
         if (entry.isDirectory()) { entries.push({ name, directory: file }); continue; }
         if (!symlink && !(entry.isFile() && name.endsWith('.jsonl'))) continue;
         pending.push((async () => {
