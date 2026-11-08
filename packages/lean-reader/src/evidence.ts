@@ -22,18 +22,24 @@ export function branchName(s: unknown): string | null {
 const PROTECTED = ['Desktop', 'Documents', 'Downloads', 'Movies', 'Music', 'Pictures', 'Library/Mobile Documents', 'Library/CloudStorage'];
 const protectedRoots = new Map<string, string[]>();
 export function protectedPath(file: string, home: string): boolean {
+  // Native is safe when it leaves the normalized spelling unchanged; aliases keep JS semantics.
+  const realpath = (p: string): string => {
+    const resolved = path.resolve(p);
+    try { if (fs.realpathSync.native(resolved) === resolved) return resolved; } catch { /* Preserve the JS fallback. */ }
+    return fs.realpathSync(p);
+  };
   let roots = protectedRoots.get(home);
   if (!roots) {
     const homes = [path.resolve(home)];
-    try { const real = fs.realpathSync(home); if (!homes.includes(real)) homes.push(real); } catch { /* Missing home. */ }
+    try { const real = realpath(home); if (!homes.includes(real)) homes.push(real); } catch { /* Missing home. */ }
     roots = homes.flatMap(h => PROTECTED.map(d => path.join(h, d)));
     protectedRoots.set(home, roots);
   }
   const inside = (p: string) => p === '/Volumes' || p.startsWith('/Volumes/') || roots!.some(r => p === r || p.startsWith(r + path.sep));
   if (inside(path.resolve(file))) return true;
   // A symlink elsewhere may point into one; resolving the link itself never opens files there.
-  try { if (inside(fs.realpathSync(file))) return true; } catch { /* A not-yet-created file can still have a symlinked parent. */ }
-  try { return inside(path.join(fs.realpathSync(path.dirname(file)), path.basename(file))); } catch { return false; }
+  try { if (inside(realpath(file))) return true; } catch { /* A not-yet-created file can still have a symlinked parent. */ }
+  try { return inside(path.join(realpath(path.dirname(file)), path.basename(file))); } catch { return false; }
 }
 function smallFile(file: string, home: string): string {
   if (protectedPath(file, home)) return '';
