@@ -81,39 +81,59 @@ function log(home: string, row: unknown) {
 }
 export async function runPass(options: Options = {}) {
   const started = performance.now(), home = options.home ?? os.homedir(), now = options.now ?? Date.now(), config = options.config ?? {};
+  type Phase = 'allowance' | 'state_read' | 'discovery' | 'scan' | 'initial_save' | 'send' | 'final_save';
+  const phases: Partial<Record<Phase, { wall_ms: number; cpu_ms: number }>> = {}, cpuStarted = process.cpuUsage();
+  let phase: Phase | undefined, phaseWall = started, phaseCpu = cpuStarted;
+  const counter = (value: number) => Number.isFinite(value) ? Math.min(2147483647, Math.max(0, Math.round(value))) : 0;
+  const markPhase = (next?: Phase) => {
+    const wall = performance.now(), cpu = process.cpuUsage();
+    if (phase) phases[phase] = { wall_ms: counter(wall - phaseWall), cpu_ms: counter((cpu.user - phaseCpu.user + cpu.system - phaseCpu.system) / 1000) };
+    phase = next; phaseWall = wall; phaseCpu = cpu;
+  };
+  const timingCounters = () => {
+    markPhase();
+    return { cpu_scope: 'process_excludes_children', phases: { ...phases, total: { wall_ms: counter(phaseWall - started), cpu_ms: counter((phaseCpu.user - cpuStarted.user + phaseCpu.system - cpuStarted.system) / 1000) } } };
+  };
   const dir = options.stateDir ?? stateDirectory(home), file = path.join(dir, 'state.json');
   const release = acquireLock(path.join(dir, 'reader.lock'));
   try {
+    markPhase('allowance');
     // Allowance goes first and on its own: one small file, its own uploads and
     // its own outbox, so a slow or failing usage pass never holds it up.
     if (!options.velocityOnly && (options.command ?? 'run') === 'run') {
       await allowancePass({ home, env: options.env ?? process.env, config, stateDir: dir, now, dryRun: (options.dryRun ?? config.dryRun) === true }).catch(() => 0);
     }
+    markPhase('state_read');
     const state = options.state ?? readState(file);
     // Velocity replay has its own bounded traversal in scan(): it admits
     // immutable archived Codex .jsonl.zst sources. The ordinary async
     // discovery pass intentionally filters those files for the five-second
     // incremental run, so do not replace the replay traversal with it.
     const velocityOnly = options.velocityOnly === true || options.command === 'velocity-backfill';
+    markPhase('discovery');
     const discovered = options.discovered ?? (velocityOnly ? undefined : await discover({ ...options, home, now, config }));
+    markPhase('scan');
     const result = scan({ ...options, home, now, config, state, discovered, backfill: options.command === 'backfill' || options.backfill });
     // Persist the outbox before attempting any network operation. Replaying an
     // accepted batch after a crash is safe because cloud rows replace totals.
+    markPhase('initial_save');
     result.stats.stateBytes = saveState(file, result.state);
+    markPhase('send');
     if (!(options.dryRun ?? config.dryRun)) result.stats.sent = await sendPending(result.state, config, { home, now, velocityOnly: options.velocityOnly === true || options.command === 'velocity-backfill' });
+    markPhase();
     if (result.state.lastError) result.stats.errors++;
     result.stats.milliseconds = performance.now() - started; result.stats.peakMemoryBytes = peakMemory();
     result.state.footprint = { milliseconds: result.stats.milliseconds, peakMemoryBytes: result.stats.peakMemoryBytes, stateBytes: result.stats.stateBytes };
+    markPhase('final_save');
     result.stats.stateBytes = saveState(file, result.state);
-    log(home, { at: new Date(now).toISOString(), ...result.stats, error: result.state.lastError });
+    log(home, { at: new Date(now).toISOString(), ...result.stats, error: result.state.lastError, timing: timingCounters() });
     return result;
   } catch (error) {
     const reason = error instanceof Error && ['state_capacity', 'invalid_state', 'invalid_window', 'source_unreadable'].includes(error.message) ? error.message : 'reader_error';
-    try { log(home, { at: new Date(now).toISOString(), files: 0, bytesRead: 0, rows: 0, sent: 0, errors: 1, milliseconds: performance.now() - started, peakMemoryBytes: peakMemory(), error: reason }); } catch { /* Preserve the original failure. */ }
+    try { log(home, { at: new Date(now).toISOString(), files: 0, bytesRead: 0, rows: 0, sent: 0, errors: 1, milliseconds: performance.now() - started, peakMemoryBytes: peakMemory(), error: reason, timing: timingCounters() }); } catch { /* Preserve the original failure. */ }
     throw new Error(reason);
   } finally { release(); }
 }
-
 const xmlEscape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
 const xmlUnescape = (s: string) => s.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&quot;', '"').replaceAll('&apos;', "'").replaceAll('&amp;', '&');
 export function launchAgent(home: string, script: string): string {
