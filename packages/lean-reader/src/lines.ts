@@ -80,7 +80,7 @@ class Projection {
   valuePath() {
     const f = this.stack.at(-1);
     const key = f && this.selected ? encodeURIComponent(f.key).replaceAll('.', '%2E') : f?.key;
-    return f ? (f.kind === 'array' ? `${f.path}[${this.evidence || f.path === 'message.usage.iterations' ? f.count : ''}]` : [f.path, key].filter(Boolean).join('.')) : '';
+    return f ? (f.kind === 'array' ? `${f.path}[${this.evidence || f.path === 'message.usage.iterations' || f.path === 'tool_calls' ? f.count : ''}]` : [f.path, key].filter(Boolean).join('.')) : '';
   }
   normalized(p: string) { return p.replace(/\[\d+\]/g, '[]'); }
   wanted() { return this.selected?.wanted ?? (this.input ? inputWanted : this.evidence ? evidenceWanted : wanted); }
@@ -90,10 +90,12 @@ class Projection {
     // Reject an excessive usage projection rather than accept partial totals.
     const iteration = /^message\.usage\.iterations\[(\d+)\]/.exec(p);
     if (iteration) { if (Number(iteration[1]) >= 4096) throw new Error('usage_projection_capacity'); return true; }
+    const toolCall = /^tool_calls\[(\d+)\]/.exec(p);
+    if (toolCall) return Number(toolCall[1]) < 256;
     return !this.evidence || ![...p.matchAll(/\[(\d+)\]/g)].some(m => Number(m[1]) >= 256);
   }
   assign(p: string, value: unknown, container = false) {
-    const parts = (this.evidence || p.startsWith('message.usage.iterations[') ? p.replace(/\[(\d+)\]/g, '.$1') : p).split('.');
+    const parts = (this.evidence || p.startsWith('message.usage.iterations[') || p.startsWith('tool_calls[') ? p.replace(/\[(\d+)\]/g, '.$1') : p).split('.');
     if (this.selected) {
       // Dynamic model/issuer keys are bounded too. Reject the whole record if
       // it exceeds the budget, rather than accepting incomplete usage totals.
@@ -217,6 +219,7 @@ class Projection {
 }
 
 const LIMIT = 1024 * 1024;
+const GENERIC_LIMIT = 64 * 1024;
 const buffer = Buffer.allocUnsafe(64 * 1024);
 export function readLines(file: string, offset: number, end: number, visit: (record: Record<string, any>, offset: number) => void | boolean, evidence = false, selectedPaths?: readonly string[], deadline?: number): { offset: number; bytes: number } {
   const fd = fs.openSync(file, 'r');
@@ -231,9 +234,18 @@ export function readLines(file: string, offset: number, end: number, visit: (rec
     if ((evidence || selected) && !projector) { projector = new Projection(evidence, false, selected); decoder = new TextDecoder(); }
     if (projector) { projector.feed(decoder!.decode(part, { stream: true })); return; }
     size += part.length;
-    if (size <= LIMIT) { chunks.push(Buffer.from(part)); return; }
+    if (size <= GENERIC_LIMIT) { chunks.push(Buffer.from(part)); return; }
+    if (size <= LIMIT) {
+      // Stream oversized GENERIC tool-step lines without materializing huge content payloads.
+      const head = Buffer.concat(chunks, Math.min(size - part.length, 512)).subarray(0, 512).toString();
+      if (!/"GENERIC"/.test(head)) { chunks.push(Buffer.from(part)); return; }
+      projector = new Projection(evidence); decoder = new TextDecoder();
+      for (const chunk of chunks) projector.feed(decoder.decode(chunk, { stream: true }));
+      chunks = []; projector.feed(decoder.decode(part, { stream: true }));
+      return;
+    }
     const head = Buffer.concat(chunks, Math.min(size - part.length, 512)).subarray(0, 512).toString();
-    if (!/"(?:assistant|user|response_item|usage|session_meta|turn_context|token_usage_record|token_count|event_msg|PLANNER_RESPONSE|USER_INPUT)"/.test(head)) { chunks = []; dropped = true; return; }
+    if (!/"(?:assistant|user|response_item|usage|session_meta|turn_context|token_usage_record|token_count|event_msg|PLANNER_RESPONSE|USER_INPUT|GENERIC)"/.test(head)) { chunks = []; dropped = true; return; }
     projector = new Projection(evidence); decoder = new TextDecoder();
     for (const chunk of chunks) projector.feed(decoder.decode(chunk, { stream: true }));
     chunks = []; projector.feed(decoder.decode(part, { stream: true }));
@@ -253,7 +265,7 @@ export function readLines(file: string, offset: number, end: number, visit: (rec
         if (completed) { completed.feed(decoder!.decode()); record = completed.finish(); }
         else if (!dropped) {
           const text = Buffer.concat(chunks).toString('utf8');
-          if (/"(?:assistant|summary|user|response_item|session_meta|turn_context|token_usage_record|token_count|event_msg|PLANNER_RESPONSE|USER_INPUT)"/.test(text)) {
+          if (/"(?:assistant|summary|user|response_item|session_meta|turn_context|token_usage_record|token_count|event_msg|PLANNER_RESPONSE|USER_INPUT|GENERIC)"/.test(text)) {
             try { record = JSON.parse(text); } catch { /* An invalid line is not usage. */ }
           }
         }

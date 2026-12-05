@@ -9,20 +9,33 @@ import { grokFile } from './grok.js';
 // (including any explicit UV_THREADPOOL_SIZE); no worker or daemon is launched.
 async function files(root: string, visited: Set<string>, since: number, tool: Tool, home: string, resolved = resolvedPath(root)): Promise<SourceFile[]> {
   if (tool === 'antigravity') {
-    // Antigravity stores compact per-step JSONL transcripts directly at
-    // <brain>/<conversation-id>/.system_generated/logs/transcript.jsonl.
-    // Never walk <brain>/<id>/scratch (which may hold cloned repos or node_modules).
+    if (protectedPath(root, home, resolved)) return [];
     const out: SourceFile[] = [];
     try {
-      const names = (await fs.promises.readdir(root)).sort();
-      for (const name of names) {
-        const candidate = path.join(root, name, '.system_generated', 'logs', 'transcript.jsonl');
-        try {
-          const s = await fs.promises.stat(candidate);
-          if (s.isFile() && s.mtimeMs >= since) out.push({ file: candidate, stat: s });
-        } catch { /* Conversation has no compact transcript yet. */ }
-      }
+      const stat = await fs.promises.stat(root), key = `${stat.dev}:${stat.ino}`;
+      if (visited.has(key)) return [];
+      visited.add(key);
+      const names = (await fs.promises.readdir(root)).filter(n => !n.startsWith('.')).sort();
+      let pending: Promise<void>[] = [];
+      const flush = async () => {
+        const results = await Promise.allSettled(pending); pending = [];
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+      };
+      try {
+        for (const name of names) {
+          const candidate = path.join(root, name, '.system_generated', 'logs', 'transcript.jsonl');
+          pending.push((async () => {
+            try {
+              const s = await fs.promises.stat(candidate);
+              if (s.isFile() && s.mtimeMs >= since) out.push({ file: candidate, stat: s });
+            } catch { /* Missing conversation transcript is skipped. */ }
+          })());
+          if (pending.length === 4) await flush();
+        }
+        await flush();
+      } finally { await Promise.allSettled(pending); }
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('source_unreadable'); }
+    out.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
     return out;
   }
   if (tool === 'grok' && protectedPath(root, home, resolved)) return [];

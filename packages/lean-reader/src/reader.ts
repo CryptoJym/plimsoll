@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { readLines } from './lines.js';
+import { readJsonFields, readLines } from './lines.js';
 import { Evidence, genericFolder, launchProject, protectedPath, resolvedPath, topRepositories } from './evidence.js';
 import { stateBytes } from './state-json.js';
 import { sdkRows, sdkPut, sdkStore, pruneSdk, hideSdkMetadata } from './sdk-store.js';
@@ -26,6 +26,7 @@ const context = (account = 'unknown'): Context => ({ model: 'unknown', cwd: '', 
 const velocityCounts = (): Omit<Velocity, 'hour' | 'tool' | 'accountKey' | 'model' | 'sessionKey' | 'tier' | 'effort'> => ({ replies: 0, freshInput: 0, cacheRead: 0, cacheWrite: 0, output: 0, reasoning: 0, timed: 0, sOut: 0, sDur: 0, sOutDur: 0, sOut2: 0, sDur2: 0, hist: Array(16).fill(0), turns: 0, turnMs: 0, ttftMs: 0, ttftN: 0 });
 const velocityFields = ['replies', 'freshInput', 'cacheRead', 'cacheWrite', 'output', 'reasoning', 'timed', 'sOut', 'sDur', 'sOutDur', 'sOut2', 'sDur2', 'turns', 'turnMs', 'ttftMs', 'ttftN'] as const;
 const lower = (value: unknown, fallback = 'unknown') => typeof value === 'string' && value.trim() ? value.trim().toLowerCase().slice(0, 40) : fallback;
+const agEffort = (model: string): string => /-(low|medium|high|xhigh|max)$/i.exec(model)?.[1].toLowerCase() ?? 'unknown';
 const codexTier = (value: unknown) => value === undefined || value === null ? 'standard' : lower(value);
 const histBucket = (rate: number) => {
   const bounds = [5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 130, 170, 220, 300, 400];
@@ -78,6 +79,10 @@ export function roots(home: string, env: Record<string, string | undefined>, con
     ...directories(home, '.grok-').map(n => ({ tool: 'grok' as const, path: path.join(home, n, 'sessions') })),
     ...(env.GROK_HOME ? [{ tool: 'grok' as const, path: path.join(env.GROK_HOME, 'sessions') }] : []),
     { tool: 'antigravity', path: path.join(home, '.gemini/antigravity/brain') },
+    { tool: 'antigravity', path: path.join(home, '.gemini/antigravity-cli/brain') },
+    ...directories(path.join(home, '.t3/userdata/providers/antigravity'))
+      .filter(n => /^[0-9a-f]{64}$/i.test(n))
+      .map(n => ({ tool: 'antigravity' as const, path: path.join(home, '.t3/userdata/providers/antigravity', n, 'antigravity-acp/brain') })),
     ...(env.ANTIGRAVITY_BRAIN_DIR ? [{ tool: 'antigravity' as const, path: env.ANTIGRAVITY_BRAIN_DIR }] : []),
   ];
   for (const root of config.roots ?? []) {
@@ -93,23 +98,28 @@ function archivedRollout(name: string, since: number): boolean {
   return Boolean(match && Date.parse(`${match[1]}T00:00:00Z`) >= since - 24 * HOUR);
 }
 function* files(root: string, visited: Set<string>, since: number, tool: Tool, home: string, includeArchived = false, resolved = resolvedPath(root)): Generator<{ file: string; stat: fs.Stats }> {
-  if (tool === 'antigravity') {
-    let names: string[];
-    try { names = fs.readdirSync(root).sort(); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw new Error('source_unreadable'); }
-    for (const name of names) {
-      const candidate = path.join(root, name, '.system_generated', 'logs', 'transcript.jsonl');
-      try {
-        const s = fs.statSync(candidate);
-        if (s.isFile() && s.mtimeMs >= since) yield { file: candidate, stat: s };
-      } catch { /* Conversation has no compact transcript yet. */ }
-    }
-    return;
-  }
   // Any configured source can be symlinked into a macOS protected folder.
   // stat() is safe there, but opening a directory or file can block forever
   // while the OS waits for user/iCloud permission. Keep the whole traversal
   // out of those locations, including velocity-only archived roots.
   if (protectedPath(root, home, resolved)) return;
+  if (tool === 'antigravity') {
+    let names: string[];
+    try {
+      const stat = fs.statSync(root), key = `${stat.dev}:${stat.ino}`;
+      if (visited.has(key)) return;
+      visited.add(key);
+      names = fs.readdirSync(root).filter(n => !n.startsWith('.')).sort();
+    } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return; throw new Error('source_unreadable'); }
+    for (const name of names) {
+      const candidate = path.join(root, name, '.system_generated', 'logs', 'transcript.jsonl');
+      try {
+        const s = fs.statSync(candidate);
+        if (s.isFile() && s.mtimeMs >= since) yield { file: candidate, stat: s };
+      } catch { /* Missing conversation transcript is skipped. */ }
+    }
+    return;
+  }
   const entries: { name: string; directory?: string; resolved?: boolean; file?: string; stat?: fs.Stats }[] = [];
   try {
     const stat = fs.statSync(root), key = `${stat.dev}:${stat.ino}`;
@@ -274,6 +284,41 @@ function claudeAccount(root: string, home: string, env: Record<string, string | 
   let realHome = home;
   try { realHome = fs.realpathSync(home); } catch { /* Optional home alias. */ }
   return ['.claude-seats', '.claude-accounts'].some(parent => path.dirname(config) === path.join(realHome, parent)) ? accounts.resolve(path.basename(config)) : 'unknown';
+}
+
+const T3_AG_ROOT = /(?:^|\/)\.t3\/userdata\/providers\/antigravity\/([0-9a-f]{64})\/antigravity-acp\/brain$/i;
+function t3AntigravityProfiles(home: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const file = path.join(home, '.t3/userdata/settings.json');
+  try {
+    // Project only provider display names and drivers; never materialize env/secrets.
+    const data = readJsonFields(file, ['providerInstances.*.displayName', 'providerInstances.*.driver'], 4 * 1024 * 1024);
+    const instances = data?.providerInstances;
+    if (!instances || typeof instances !== 'object' || Array.isArray(instances)) return map;
+    for (const [instanceId, entry] of Object.entries(instances)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const hash = crypto.createHash('sha256').update(instanceId).digest('hex');
+      const display = typeof (entry as any).displayName === 'string' ? (entry as any).displayName : '';
+      const emailMatch = /[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,189}\.[a-zA-Z]{2,}/.exec(display);
+      const identity = emailMatch ? `antigravity:${emailMatch[0].toLowerCase()}` : `antigravity-t3:${instanceId}`;
+      map.set(hash, accountKey(identity));
+    }
+  } catch { /* Optional T3 settings. */ }
+  return map;
+}
+function antigravityAccount(rootPath: string, home: string, t3Profiles: Map<string, string>): string {
+  const match = T3_AG_ROOT.exec(rootPath.split(path.sep).join('/'));
+  if (match) {
+    const hash = match[1].toLowerCase();
+    return t3Profiles.get(hash) ?? accountKey(`antigravity-t3:${hash.slice(0, 16)}`);
+  }
+  for (const candidate of [path.join(home, '.gemini/installation_id'), path.join(path.dirname(rootPath), 'installation_id')]) {
+    try {
+      const installId = fs.readFileSync(candidate, 'utf8').trim();
+      if (installId) return accountKey(`antigravity:${installId}`);
+    } catch { /* Try next installation_id source. */ }
+  }
+  return 'antigravity:default';
 }
 
 function prune(state: State, cutoff: number) {
@@ -484,6 +529,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
   // rollouts. Ordinary passes must never decode a new .jsonl.zst file: doing
   // so turns the five-second incremental pass into a historical full scan.
   const sources: Source[] = velocityOnly ? archivedSources(discoveredSources) : discoveredSources;
+  let t3Profiles: Map<string, string> | undefined;
   for (const root of sources) {
     aggregate = root.aggregate === true && root.tool === 'claude_code';
     if (aggregate && !velocityOnly) continue;
@@ -491,11 +537,8 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
     const getAccount = () => {
       if (rootAccount !== undefined) return rootAccount;
       if (root.tool === 'antigravity') {
-        try {
-          const installId = fs.readFileSync(path.join(home, '.gemini/installation_id'), 'utf8').trim();
-          if (installId) return rootAccount = accountKey(`antigravity:${installId}`);
-        } catch { /* Optional installation_id. */ }
-        return rootAccount = 'antigravity:default';
+        t3Profiles ??= t3AntigravityProfiles(home);
+        return rootAccount = antigravityAccount(root.path, home, t3Profiles);
       }
       if (root.tool === 'grok') {
         const id = grokUser(root.path, home);
@@ -573,6 +616,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
         else projects.rememberFolder(ctx.cwd, root.tool, ctx.session, at);
       };
       if (root.tool === 'claude_code') ctx.account = getAccount();
+      if (root.tool === 'antigravity' && (!ctx.account || ctx.account === 'unknown' || ctx.account === 'antigravity:default')) ctx.account = getAccount();
       // Archived files are immutable in ordinary passes; avoid decoding them
       // again when their source metadata has not changed. A velocity replay
       // deliberately decodes each file for its bounded window.
@@ -587,6 +631,24 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
           stats.bytesRead += replayed; ledger.note(root.tool, file, replayed, 0, 'evidence');
           tracked.evidenceOffset = tracked.offset; tracked.evidenceContext = evidenceContext;
         }
+        const flushPendingAg = (dur?: number) => {
+          const pending = ctx.pendingAg;
+          if (!pending) return;
+          delete ctx.pendingAg;
+          const savedModel = ctx.model, savedEffort = ctx.effort;
+          ctx.model = pending.model; ctx.effort = pending.effort;
+          const validDur = dur !== undefined && dur >= 0.3 && dur <= 900 ? dur : undefined;
+          const added = add('antigravity', ctx, pending.stamp, pending.stepId, pending.tokens, undefined, { tier: 'standard', effort: pending.effort, dur: validDur }, pending.replayed === true);
+          if (added) ctx.lastReplyAt = pending.time;
+          ctx.model = savedModel; ctx.effort = savedEffort;
+        };
+        const flushStaleAg = () => {
+          if (root.tool === 'antigravity' && ctx.pendingAg && (velocityOnly || now - ctx.pendingAg.time >= 120_000)) {
+            if (!ctx.session) ctx.session = path.basename(path.dirname(path.dirname(path.dirname(file))));
+            flushPendingAg(undefined);
+          }
+        };
+        flushStaleAg();
         if (tracked.offset === sourceSize && !velocityOnly) { remember(tracked.mtime); continue; }
         const from = tracked.offset;
         const result = readLines(sourcePath, from, sourceSize, (r, recordEnd) => {
@@ -594,15 +656,28 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
             ctx.session = path.basename(path.dirname(path.dirname(path.dirname(file))));
             const stamp = typeof r.created_at === 'string' ? r.created_at : '';
             const eventTime = stamp ? Date.parse(stamp) : NaN;
-            if (r.type === 'USER_INPUT' && Number.isFinite(eventTime)) { ctx.lastInputAt = eventTime; return; }
-            if (r.type !== 'PLANNER_RESPONSE' || !stamp || !Number.isFinite(eventTime)) return;
-            for (const tc of Array.isArray(r.tool_calls) ? r.tool_calls : []) {
+            if (r.type === 'USER_INPUT') {
+              flushPendingAg(undefined);
+              if (Number.isFinite(eventTime)) ctx.lastInputAt = eventTime;
+              return;
+            }
+            if (r.type !== 'PLANNER_RESPONSE') {
+              if (ctx.pendingAg) {
+                const dur = Number.isFinite(eventTime) && eventTime >= ctx.pendingAg.time ? (eventTime - ctx.pendingAg.time) / 1000 : undefined;
+                flushPendingAg(dur);
+              }
+              return;
+            }
+            flushPendingAg(undefined);
+            if (!stamp || !Number.isFinite(eventTime)) return;
+            const toolCalls = Array.isArray(r.tool_calls) ? r.tool_calls : [];
+            for (const tc of toolCalls) {
               if (!tc || typeof tc !== 'object') continue;
               markAction(ctx, tc.name, 'antigravity');
-              const args = tc.args && typeof tc.args === 'object' ? tc.args as Record<string, unknown> : null;
+              const args = tc.args && typeof tc.args === 'object' ? tc.args : null;
               if (args) {
                 for (const key of ['Cwd', 'DirectoryPath', 'Path', 'TargetFile']) {
-                  const raw = typeof args[key] === 'string' ? (args[key] as string).replace(/^"|"$/g, '') : '';
+                  const raw = typeof args[key] === 'string' ? args[key].replace(/^"|"$/g, '') : '';
                   if (raw.startsWith('/') && !raw.includes('/.gemini/') && !raw.startsWith('/tmp/')) {
                     const candidate = key === 'Cwd' || key === 'DirectoryPath' ? raw : path.dirname(raw);
                     if (candidate && candidate !== '/') { ctx.cwd = candidate.slice(0, 4096); break; }
@@ -610,18 +685,22 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
                 }
               }
             }
-            const model = string(r.model);
-            if (!model) return;
+            const model = string(r.model) || 'unknown';
             const freshInput = integer(r.input_tokens);
             const cacheRead = integer(r.cache_read_tokens);
             const output = integer(r.output_tokens);
             if (freshInput + cacheRead + output === 0) return;
-            ctx.model = model;
+            const effort = agEffort(model);
+            ctx.model = model; ctx.effort = effort;
             const stepId = r.step_index !== undefined && r.step_index !== null ? `${ctx.session}:${r.step_index}` : `${ctx.session}:${stamp}`;
-            const base = Math.max(ctx.lastInputAt ?? -Infinity, ctx.lastReplyAt ?? -Infinity);
-            const dur = Number.isFinite(base) ? (eventTime - base) / 1000 : NaN;
-            const added = add('antigravity', ctx, stamp, stepId, { requests: 1, freshInput, cacheRead, cacheWrite: 0, output }, undefined, { tier: 'standard', effort: 'unknown', dur }, wasReplayed(eventTime, recordEnd));
-            if (added) ctx.lastReplyAt = eventTime;
+            const tokens: Counts = { requests: 1, freshInput, cacheRead, cacheWrite: 0, output };
+            const replayed = wasReplayed(eventTime, recordEnd);
+            if (toolCalls.length > 0) {
+              ctx.pendingAg = { stamp, time: eventTime, stepId, model, effort, tokens, ...(replayed ? { replayed: true } : {}) };
+            } else {
+              const added = add('antigravity', ctx, stamp, stepId, tokens, undefined, { tier: 'standard', effort, dur: undefined }, replayed);
+              if (added) ctx.lastReplyAt = eventTime;
+            }
             return;
           }
           if (root.tool === 'grok') {
@@ -747,7 +826,8 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
             }
             ctx.previous = current;
           }
-        }, Boolean(evidence) && root.tool !== 'grok', root.tool === 'grok' ? grokFields : undefined);
+        }, Boolean(evidence) && root.tool !== 'grok' && root.tool !== 'antigravity', root.tool === 'grok' ? grokFields : undefined);
+        flushStaleAg();
         tracked.offset = result.offset; stats.bytesRead += result.bytes; ledger.note(root.tool, file, result.bytes, from, fresh ? 'new' : reset ? 'reset' : 'append');
         if (velocityOnly) {
           const normal = retainedState.files[file];

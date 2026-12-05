@@ -180,7 +180,7 @@ export function launchAgent(home: string, script: string): string {
       node = xmlUnescape(executable); break;
     } catch { /* Another optional agent, or a Node that no longer starts. */ }
   }
-  const env = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME'].filter(k => process.env[k]).map(k => `<key>${k}</key><string>${xmlEscape(process.env[k]!)}</string>`).join('');
+  const env = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GROK_HOME', 'ANTIGRAVITY_BRAIN_DIR'].filter(k => process.env[k]).map(k => `<key>${k}</key><string>${xmlEscape(process.env[k]!)}</string>`).join('');
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>

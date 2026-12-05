@@ -1,5 +1,6 @@
 export type Tool = 'claude_code' | 'codex' | 'grok' | 'antigravity';
 export type Counts = { requests: number; freshInput: number; cacheRead: number; cacheWrite: number; output: number };
+export type PendingAg = { stamp: string; time: number; stepId: string; model: string; effort: string; tokens: Counts; replayed?: boolean };
 export type Hour = Counts & { hour: string; tool: Tool; accountKey: string; model: string; sessionKey: string; projectHint: string | null; projectSource: 'launch_tag' | 'git_repo' | 'none' };
 export type RepoTouch = { name: string; events: number };
 export type ActionKind = 'edit' | 'shell' | 'read' | 'search' | 'web' | 'browser' | 'mcp' | 'agent' | 'other';
@@ -7,7 +8,7 @@ export type Actions = Record<ActionKind, number>;
 export type Session = { tool: Tool; sessionKey: string; title: string | null; folderLabel: string | null; projectHint: string | null; firstSeen: string; lastSeen: string; gitBranch?: string | null; reposTouched?: RepoTouch[]; parentSessionKey?: string | null; entrypoint?: string | null; actions?: Actions | null };
 export type EvidenceContext = { cwd: string; session: string; gitBranch?: string | null; time?: number };
 export type Seat = { tool: Tool; accountKey: string; plan: string | null; usedPercent: number | null; windowMinutes: number | null; resetsAt: string | null; creditsBalance: string | null; observedAt: string };
-export type Context = { model: string; cwd: string; session: string; account: string; title: string | null; previous?: Record<string, number>; records: boolean; tier?: string; effort?: string; lastInputAt?: number; lastReplyAt?: number; parentSessionKey?: string | null; entrypoint?: string | null; actions?: Actions };
+export type Context = { model: string; cwd: string; session: string; account: string; title: string | null; previous?: Record<string, number>; records: boolean; tier?: string; effort?: string; lastInputAt?: number; lastReplyAt?: number; parentSessionKey?: string | null; entrypoint?: string | null; actions?: Actions; pendingAg?: PendingAg };
 export type FileState = { dev: number; ino: number; size: number; offset: number; mtime: number; context: Context; fallback: Record<string, Counts>; velocityFallback?: Record<string, Velocity>; fallbackLastReplyAt?: number; evidenceOffset?: number; evidenceContext?: EvidenceContext };
 // Glob roots retain compact UTC-day/session totals and separately pruned cursors.
 export type SdkCursor = [dev: number, ino: number, size: number, offset: number, mtime: number];
