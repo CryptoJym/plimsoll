@@ -37,7 +37,7 @@ export function makeBatches(state: State, tenantId: string, now: number, config:
     }
     if (kind === 'sessions') for (const field of ['parentSessionKey', 'entrypoint', 'actions'] as const) if (Object.hasOwn(original, field)) value[field] = original[field];
     if (kind === 'velocity' && !batch.body.velocity) batch.body.velocity = [];
-    const n = Buffer.byteLength(JSON.stringify(value)) + 1, limit = kind === 'hours' || kind === 'velocity' ? 2000 : kind === 'sessions' ? 500 : 50;
+    const n = Buffer.byteLength(JSON.stringify(value)) + 1, limit = kind === 'hours' ? 2000 : kind === 'velocity' || kind === 'sessions' ? 500 : 50;
     const current = kind === 'velocity' ? (batch.body.velocity ?? []) : batch.body[kind];
     if (current.length >= limit || bytes + n > MAX_BODY) { result.push(batch); batch = empty(); bytes = Buffer.byteLength(JSON.stringify(batch.body)); if (kind === 'velocity') batch.body.velocity = []; }
     if (bytes + n > MAX_BODY) throw new Error('row_too_large');
