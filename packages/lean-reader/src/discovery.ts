@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { roots } from './reader.js';
+import { remoteCopy, roots } from './reader.js';
 import { HOUR, WINDOW, type Options, type Source, type SourceFile, type Tool } from './types.js';
 import { protectedPath, resolvedPath } from './evidence.js';
 import { grokFile } from './grok.js';
@@ -56,7 +56,7 @@ async function files(root: string, visited: Set<string>, since: number, tool: To
         const name = entry.name, file = path.join(root, name), symlink = entry.isSymbolicLink();
         // The name filter first: only folders and updates.jsonl can matter.
         if (tool === 'grok' && ((!entry.isDirectory() && !symlink && name !== 'updates.jsonl') || protectedPath(file, home, resolved && !symlink))) continue;
-        if (entry.isDirectory()) { entries.push({ name, directory: file, resolved }); continue; }
+        if (entry.isDirectory()) { if (!remoteCopy(tool, name)) entries.push({ name, directory: file, resolved }); continue; }
         if (!symlink && !(entry.isFile() && name.endsWith('.jsonl'))) continue;
         pending.push((async () => {
           try {

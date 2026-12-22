@@ -300,5 +300,6 @@ test('antigravity transcripts capture model tokens, git repo hints, dedup on res
   assert.equal(agRows2.find(r => r.model === 'gemini-4-neon-xhigh')?.requests, 1);
 
   const xml = reader.launchAgent(home, '/synthetic/plimsoll-lean.mjs');
-  assert.ok(xml.includes('<key>LimitLoadToSessionType</key><string>Background</string>'));
+  // Background alone is refused by the login session, so the reader never came back after a restart.
+  assert.ok(xml.includes('<key>LimitLoadToSessionType</key><array><string>Aqua</string><string>Background</string></array>'));
 });

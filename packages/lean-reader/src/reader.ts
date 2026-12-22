@@ -97,6 +97,11 @@ function archivedRollout(name: string, since: number): boolean {
   const match = /^rollout-(\d{4}-\d{2}-\d{2})T/.exec(name);
   return Boolean(match && Date.parse(`${match[1]}T00:00:00Z`) >= since - 24 * HOUR);
 }
+/** The desktop app keeps a copy of every SSH chat in ~/.claude/projects/ssh-<session id>. The Mac that ran the chat
+ * reads and sends the original, and Spend adds machines together, so a copy sent from here would count twice. */
+export const remoteCopy = (tool: Tool, name: string): boolean =>
+  tool === 'claude_code' && /^ssh-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name);
+
 function* files(root: string, visited: Set<string>, since: number, tool: Tool, home: string, includeArchived = false, resolved = resolvedPath(root)): Generator<{ file: string; stat: fs.Stats }> {
   // Any configured source can be symlinked into a macOS protected folder.
   // stat() is safe there, but opening a directory or file can block forever
@@ -135,7 +140,7 @@ function* files(root: string, visited: Set<string>, since: number, tool: Tool, h
         const file = path.join(root, entry.name);
         if (tool === 'grok' && (!entry.isDirectory() && !entry.isSymbolicLink() && entry.name !== 'updates.jsonl')) continue;
         if (protectedPath(file, home, resolved && !entry.isSymbolicLink())) continue;
-        if (entry.isDirectory()) entries.push({ name: entry.name, directory: file, resolved });
+        if (entry.isDirectory()) { if (!remoteCopy(tool, entry.name)) entries.push({ name: entry.name, directory: file, resolved }); }
         else if (entry.isSymbolicLink()) {
           try {
             const s = fs.statSync(file);

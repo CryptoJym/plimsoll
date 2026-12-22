@@ -187,7 +187,7 @@ export function launchAgent(home: string, script: string): string {
 <key>Label</key><string>com.plimsoll.lean-reader</string>
 <key>ProgramArguments</key><array><string>${xmlEscape(node)}</string><string>${xmlEscape(script)}</string><string>run</string></array>
 <key>StartInterval</key><integer>300</integer><key>RunAtLoad</key><true/>
-<key>LimitLoadToSessionType</key><string>Background</string>
+<key>LimitLoadToSessionType</key><array><string>Aqua</string><string>Background</string></array>
 <key>ProcessType</key><string>Standard</string><key>LowPriorityIO</key><false/><key>Nice</key><integer>10</integer>
 <key>EnvironmentVariables</key><dict>${env}<key>NODE_OPTIONS</key><string>--jitless --max-old-space-size=${HEAP_MB} --max-semi-space-size=1</string></dict>
 </dict></plist>\n`;
