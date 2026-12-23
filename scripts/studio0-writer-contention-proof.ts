@@ -21,11 +21,15 @@ const config = collectorConfigSchema.parse({
 const rows = 5_000;
 const padding = "x".repeat(5_000);
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+// Legacy fixture rows are stamped on the previous UTC day. Delivery measures the
+// oldest pending row against the wall clock (a 90-day budget), so fixed
+// 2026-09-23 stamps paused legacy migration from 2026-12-23 UTC on.
+const legacyAt = `${new Date(Date.now() - 24 * 60 * 60 * 1_000).toISOString().slice(0, 10)}T00:00:00.000Z`;
 
 function payload(n: number) {
   return JSON.stringify({
     id: uuid(n), source: "codex", dataMode: "metadata", eventType: "assistant_response",
-    observedAt: "2026-09-23T00:00:00.000Z", actionClass: "other",
+    observedAt: legacyAt, actionClass: "other",
     inputTokens: 1, outputTokens: 1, metadata: { fixture: padding },
   });
 }
@@ -46,9 +50,9 @@ async function main() {
   const intake = new LocalEventBuffer(ledger, { databaseBusyTimeoutMs: 0, workspaceId: workspace });
   const insert = intake.database.prepare(`insert into buffered_events
     (id, source, event_type, data_mode, observed_at, payload_json, created_at, workspace_id)
-    values (?, 'codex', 'assistant_response', 'metadata', '2026-09-23T00:00:00.000Z', ?, '2026-09-23T00:00:00.000Z', ?)`);
+    values (?, 'codex', 'assistant_response', 'metadata', ?, ?, ?, ?)`);
   intake.database.transaction(() => {
-    for (let n = 1; n <= rows; n++) insert.run(uuid(n), payload(n), workspace);
+    for (let n = 1; n <= rows; n++) insert.run(uuid(n), legacyAt, payload(n), legacyAt, workspace);
   })();
   const server = createCollectorServer(config, intake);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
