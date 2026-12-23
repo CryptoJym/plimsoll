@@ -81,7 +81,7 @@ test('velocity replay skips configured roots in macOS protected folders', t => {
   assert.equal(Object.keys(replay.state.velocity).length, 0);
 });
 
-test('velocity uploads batch at most 500 rows per request', () => {
+test('velocity uploads batch at most 200 rows per request', () => {
   const state = reader.emptyState();
   for (let i = 0; i < 1763; i++) {
     const key = `k-${i}`;
@@ -95,6 +95,6 @@ test('velocity uploads batch at most 500 rows per request', () => {
     state.velocityPending[key] = 1;
   }
   const batches = reader.makeBatches(state, 'synthetic-tenant', window.now, { sendVelocity: true });
-  assert.deepEqual(batches.map(b => b.body.velocity.length), [500, 500, 500, 263]);
-  assert.deepEqual(batches.map(b => b.velocityKeys.length), [500, 500, 500, 263]);
+  assert.deepEqual(batches.map(b => b.body.velocity.length), [200, 200, 200, 200, 200, 200, 200, 200, 163]);
+  assert.deepEqual(batches.map(b => b.velocityKeys.length), [200, 200, 200, 200, 200, 200, 200, 200, 163]);
 });
