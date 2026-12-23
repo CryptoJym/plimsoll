@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -97,4 +98,64 @@ test('velocity uploads batch at most 200 rows per request', () => {
   const batches = reader.makeBatches(state, 'synthetic-tenant', window.now, { sendVelocity: true });
   assert.deepEqual(batches.map(b => b.body.velocity.length), [200, 200, 200, 200, 200, 200, 200, 200, 163]);
   assert.deepEqual(batches.map(b => b.velocityKeys.length), [200, 200, 200, 200, 200, 200, 200, 200, 163]);
+});
+
+test('velocity failure does not roll back metadata or leave metadataPending stuck true', async t => {
+  const home = fixture(); t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const received = [];
+  let failVelocity = true;
+  const server = http.createServer(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    received.push({ hours: body.hours.length, sessions: body.sessions.length, seats: body.seats.length, velocity: body.velocity?.length ?? 0 });
+    if (failVelocity && (body.velocity?.length ?? 0) > 0) { res.writeHead(503).end(); return; }
+    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const credentialsFrom = path.join(home, 'credentials.json');
+  fs.writeFileSync(credentialsFrom, JSON.stringify({ uploadUrl: origin + '/ingest', installKey: 'k', uploadSigningSecret: 's', tenantId: '00000000-0000-0000-0000-000000000000' }));
+
+  const state = reader.emptyState();
+  state.metadataPending = true;
+  state.hours['h-1'] = { hour: '2026-12-23T20:00:00.000Z', tool: 'claude_code', accountKey: 'acct', model: 'claude-opus-5-5', sessionKey: 's-1', projectHint: null, projectSource: 'none', requests: 1, freshInput: 10, cacheRead: 0, cacheWrite: 0, output: 20 };
+  state.pending['h-1'] = true;
+  state.sessions['s-1'] = { tool: 'claude_code', sessionKey: 's-1', title: null, folderLabel: null, projectHint: null, firstSeen: '2026-12-23T20:00:00.000Z', lastSeen: '2026-12-23T20:00:00.000Z' };
+  state.seats['claude_code:acct'] = { tool: 'claude_code', accountKey: 'acct', plan: null, usedPercent: null, windowMinutes: null, resetsAt: null, creditsBalance: null, observedAt: '2026-12-23T20:00:00.000Z' };
+  for (let i = 0; i < 450; i++) {
+    const key = `v-${i}`;
+    state.velocity[key] = {
+      hour: '2026-12-23T20:00:00.000Z', tool: 'claude_code', accountKey: 'acct', model: 'claude-opus-5-5',
+      sessionKey: `s-${i}`, tier: 'standard', effort: 'high', replies: 1,
+      freshInput: 10, cacheRead: 0, cacheWrite: 0, output: 20, reasoning: 0,
+      timed: 1, sOut: 20, sDur: 1, sOutDur: 20, sOut2: 400, sDur2: 1, hist: Array(16).fill(0),
+      turns: 1, turnMs: 1000, ttftMs: 100, ttftN: 1,
+    };
+    state.velocityPending[key] = 1;
+  }
+
+  const config = { credentialsFrom, sendVelocity: true };
+  await reader.sendPending(state, config, { home, now: window.now });
+  assert.equal(state.lastError, 'upload_http_503');
+  assert.equal(Object.keys(state.pending).length, 0, 'hours already acked stay cleared');
+  assert.equal(state.metadataPending, false, 'metadataPending clears once hours/sessions/seats ack');
+  assert.equal(Object.keys(state.velocityPending).length, 450, 'failed velocity stays queued');
+  assert.deepEqual(received, [
+    { hours: 1, sessions: 1, seats: 1, velocity: 0 },
+    { hours: 0, sessions: 0, seats: 0, velocity: 200 },
+  ]);
+
+  failVelocity = false;
+  received.length = 0;
+  await reader.sendPending(state, config, { home, now: state.nextSend + 1 });
+  assert.equal(state.lastError, null);
+  assert.equal(state.failures, 0);
+  assert.equal(state.metadataPending, false);
+  assert.equal(Object.keys(state.velocityPending).length, 0);
+  assert.deepEqual(received, [
+    { hours: 0, sessions: 0, seats: 0, velocity: 200 },
+    { hours: 0, sessions: 0, seats: 0, velocity: 200 },
+    { hours: 0, sessions: 0, seats: 0, velocity: 50 },
+  ]);
 });

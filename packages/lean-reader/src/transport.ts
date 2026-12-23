@@ -13,7 +13,7 @@ const MAX_BODY = 1024 * 1024;
 // The collector's own config carries its capture roots too: 18.8 MB on one Mac.
 const MAX_CREDENTIALS = 64 * 1024 * 1024;
 type Body = { schema: string; tenantId: string; reader: { version: string; machineName: string }; sentAt: string; hours: Hour[]; sessions: Session[]; seats: Seat[]; velocity?: Velocity[] };
-type Batch = { body: Body; keys: string[]; velocityKeys: string[]; sdkKeys: [string, string][] };
+type Batch = { body: Body; keys: string[]; velocityKeys: string[]; sdkKeys: [string, string][]; clearsMetadata?: boolean };
 export type Upload = { url: URL; installKey: string; secret: string; tenantId: string };
 export const readerInfo = () => ({ version: '0.1.0', machineName: os.hostname().split('.')[0] });
 const wireFields = {
@@ -28,6 +28,13 @@ export function makeBatches(state: State, tenantId: string, now: number, config:
   const includeVelocity = velocityOnly || config.sendVelocity === true;
   const empty = (): Batch => ({ body: { schema: 'plimsoll.lean.usage.v1', tenantId, reader: readerInfo(), sentAt: new Date(now).toISOString(), hours: [], sessions: [], seats: [] }, keys: [], velocityKeys: [], sdkKeys: [] });
   let batch = empty(), bytes = Buffer.byteLength(JSON.stringify(batch.body));
+  const flush = () => {
+    if (batch.body.hours.length || batch.body.sessions.length || batch.body.seats.length || batch.body.velocity?.length) {
+      result.push(batch);
+      batch = empty();
+      bytes = Buffer.byteLength(JSON.stringify(batch.body));
+    }
+  };
   const append = (kind: 'hours' | 'sessions' | 'seats' | 'velocity', value: any, key?: string) => {
     const original = value;
     value = Object.fromEntries(wireFields[kind].map(field => [field, original[field]]));
@@ -54,8 +61,21 @@ export function makeBatches(state: State, tenantId: string, now: number, config:
     // Clear only after every hour AND its metadata have been acknowledged.
     batch.sdkKeys.push([day, id]);
   }
+  // Keep hours/sessions/seats/SDK batches independent of velocity uploads so a
+  // velocity timeout can never roll back metadata or hold metadataPending true.
+  const hasVelocity = includeVelocity && Object.keys(state.velocityPending ?? {}).some(key => Boolean(state.velocity[key]));
+  if (!velocityOnly && state.metadataPending) {
+    if (batch.body.hours.length || batch.body.sessions.length || batch.body.seats.length) {
+      batch.clearsMetadata = true;
+      if (hasVelocity) flush();
+    } else if (result.length > 0) {
+      result[result.length - 1].clearsMetadata = true;
+    }
+  } else if (hasVelocity) {
+    flush();
+  }
   if (includeVelocity) for (const key of Object.keys(state.velocityPending ?? {})) if (state.velocity[key]) append('velocity', state.velocity[key], key);
-  if (batch.body.hours.length || batch.body.sessions.length || batch.body.seats.length || batch.body.velocity?.length) result.push(batch);
+  flush();
   return result;
 }
 
@@ -117,15 +137,22 @@ export async function sendPending(state: State, config: Config, options: { home:
   if (!hasPending || options.now < state.nextSend) return 0;
   let sent = 0;
   try {
-    const upload = openUpload(config, options.home), deadline = Date.now() + 30_000;
-    for (const batch of makeBatches(state, upload.tenantId, options.now, config, options.velocityOnly === true)) {
-      if (Date.now() >= deadline) throw new Error('upload_deadline');
-      await post(upload.url, JSON.stringify(batch.body), upload.installKey, upload.secret, deadline);
+    const upload = openUpload(config, options.home), runDeadline = Date.now() + 120_000;
+    const batches = makeBatches(state, upload.tenantId, options.now, config, options.velocityOnly === true);
+    if (!options.velocityOnly && state.metadataPending && !batches.some(b => b.clearsMetadata)) {
+      state.metadataPending = false;
+    }
+    for (const batch of batches) {
+      const nowMs = Date.now();
+      if (nowMs >= runDeadline) throw new Error('upload_deadline');
+      const batchDeadline = Math.min(runDeadline, nowMs + 30_000);
+      await post(upload.url, JSON.stringify(batch.body), upload.installKey, upload.secret, batchDeadline);
       for (const key of batch.keys) delete state.pending[key];
       for (const key of batch.velocityKeys) delete state.velocityPending[key];
       for (const [day, id] of batch.sdkKeys) {
         const row = sdkGet(state, day, id)!; row[6] = false; sdkPut(state, day, id, row);
       }
+      if (batch.clearsMetadata) state.metadataPending = false;
       sent += batch.body.hours.length + (batch.body.velocity?.length ?? 0);
       state.lastSend = new Date(options.now).toISOString();
     }
