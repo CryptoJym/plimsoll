@@ -1962,6 +1962,19 @@ async function main() {
   const received: number[] = [];
   const uploadBodies: string[] = [];
   const stub = http.createServer((request, response) => {
+    if (
+      request.method !== "POST" ||
+      request.url !== "/ingest" ||
+      !request.headers["x-plimsoll-install-key"]
+    ) {
+      request.on("error", () => undefined);
+      request.resume();
+      if (!response.destroyed) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end("{}");
+      }
+      return;
+    }
     let body = "";
     request.on("data", (chunk) => (body += chunk));
     request.on("end", () => {

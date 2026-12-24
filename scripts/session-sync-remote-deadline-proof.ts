@@ -61,6 +61,21 @@ async function waitFor(check: () => boolean, ms: number) {
   return false;
 }
 
+function isFixtureIngestRequest(request: http.IncomingMessage): boolean {
+  return request.method === "POST"
+    && request.url === "/ingest"
+    && request.headers["x-plimsoll-install-key"] === installKey;
+}
+
+function rejectUnrelatedRequest(request: http.IncomingMessage, response: http.ServerResponse): void {
+  request.on("error", () => undefined);
+  request.resume();
+  if (!response.destroyed) {
+    response.writeHead(404, { "content-type": "application/json" });
+    response.end("{}");
+  }
+}
+
 async function child(port: number) {
   const buffer = new LocalEventBuffer(ledgerPath, { workspaceId: tenantId });
   try {
@@ -94,6 +109,10 @@ async function main() {
   let decisionAtMs = 0;
   let guardAllowed = false;
   const delayedEndpoint = http.createServer(async (request, response) => {
+    if (!isFixtureIngestRequest(request)) {
+      rejectUnrelatedRequest(request, response);
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     wireBody = Buffer.concat(chunks).toString("utf8");
@@ -114,6 +133,8 @@ async function main() {
   try {
     const delayedPort = (delayedEndpoint.address() as { port: number }).port;
     assert.notEqual(delayedPort, 48271);
+    assert.equal((await fetch(`http://127.0.0.1:${delayedPort}/`)).status, 404);
+    assert.equal(wireBody, "");
     const delayed = await runSessionSync(config(delayedPort, 1), {
       ledgerDb: delayedBuffer.database, sessionIds: [delayedSession], until,
       incremental: true, maxAttemptsPerBatch: 1, delayMs: 0, log: () => undefined,
@@ -201,6 +222,10 @@ async function main() {
   const remoteRows = new Set<string>();
   let refusal = "";
   const endpoint = http.createServer(async (request, response) => {
+    if (!isFixtureIngestRequest(request)) {
+      rejectUnrelatedRequest(request, response);
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     const raw = Buffer.concat(chunks).toString("utf8");
@@ -229,6 +254,7 @@ async function main() {
   await new Promise<void>((resolve) => endpoint.listen(0, "127.0.0.1", resolve));
   const port = (endpoint.address() as { port: number }).port;
   assert.notEqual(port, 48271);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 404);
   const proofEntry = fileURLToPath(import.meta.url);
   const runner = spawn(process.execPath, ["--import", path.join(repoRoot, "node_modules/tsx/dist/loader.mjs"),
     proofEntry, "--child-crash", String(port)], { cwd: repoRoot, env: process.env, stdio: "ignore" });
@@ -269,6 +295,7 @@ async function main() {
       assert.equal(restarted.database.prepare("delete from buffered_events where session_id = ?")
         .run(firstSession).changes, 1);
       completion.check("stuck_lease_expires_and_erasure_completes");
+      assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 404);
       proceed();
       await settledPromise;
       assert.ok(refusal === "session_sync_clock_skew" || refusal === "session_sync_expired");

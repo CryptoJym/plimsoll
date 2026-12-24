@@ -41,6 +41,19 @@ function leaseToken(buffer: LocalEventBuffer, sessionId: string): string | undef
 
 async function server(handler: (raw: string, response: http.ServerResponse) => void | Promise<void>) {
   const endpoint = http.createServer(async (request, response) => {
+    if (
+      request.method !== "POST" ||
+      request.url !== "/ingest" ||
+      request.headers["x-plimsoll-install-key"] !== installKey
+    ) {
+      request.on("error", () => undefined);
+      request.resume();
+      if (!response.destroyed) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end("{}");
+      }
+      return;
+    }
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(Buffer.from(chunk));
     await handler(Buffer.concat(chunks).toString("utf8"), response);
@@ -80,6 +93,8 @@ async function main() {
     }));
   });
   try {
+    assert.equal((await fetch(`http://127.0.0.1:${lockedServer.port}/`)).status, 404);
+    assert.equal(wire, "");
     const result = await runSessionSync(config(lockedServer.port, 1), {
       ledgerDb: locked.database, sessionIds: [lockedSession], until,
       incremental: true, maxAttemptsPerBatch: 1, delayMs: 0, log: () => undefined,
