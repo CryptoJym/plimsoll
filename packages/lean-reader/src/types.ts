@@ -36,6 +36,7 @@ export type State = {
   evidence?: Record<string, { repos: RepoTouch[]; gitBranch: string | null; branchAt: number; lastSeen: number }>;
   evidenceSeen?: Record<string, number>;
   seenPacked?: Record<string, string>; evidenceSeenPacked?: Record<string, string>;
+  sessionAck?: string;
   metadataPending: boolean; lastSend: string | null; lastError: string | null; failures: number; nextSend: number;
   footprint: { milliseconds: number; peakMemoryBytes: number; stateBytes: number } | null;
 };

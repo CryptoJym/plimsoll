@@ -23,7 +23,33 @@ const wireFields = {
   velocity: ['hour', 'tool', 'accountKey', 'model', 'sessionKey', 'tier', 'effort', 'replies', 'freshInput', 'cacheRead', 'cacheWrite', 'output', 'reasoning', 'timed', 'sOut', 'sDur', 'sOutDur', 'sOut2', 'sDur2', 'hist', 'turns', 'turnMs', 'ttftMs', 'ttftN'],
 };
 
-export function makeBatches(state: State, tenantId: string, now: number, config: Config = {}, velocityOnly = false): Batch[] {
+// An acknowledgement is for exactly one destination and the exact rows sent.
+// Persist only one digest, never a second copy of the sessions or credentials.
+// Callers without a clean prior checkpoint (including retries) send every row.
+type SessionSnapshot = { digest: string; rows: Set<string> };
+const sessionHash = (session: Session) => crypto.createHash('sha256').update(JSON.stringify(session)).digest('base64');
+function sessionSnapshot(state: State, index: boolean): SessionSnapshot {
+  const hash = crypto.createHash('sha256'), rows = new Set<string>();
+  for (const session of Object.values(state.sessions)) {
+    const key = sessionHash(session);
+    if (index) rows.add(key);
+    hash.update(key);
+  }
+  return { digest: hash.digest('base64'), rows };
+}
+export function previousSessions(state: State): SessionSnapshot | undefined {
+  if (state.metadataPending || !state.sessionAck) return;
+  return sessionSnapshot(state, true);
+}
+function receipt(upload: Upload, config: Config, snapshot: SessionSnapshot): string {
+  return crypto.createHash('sha256').update(JSON.stringify([
+    'sessions-v1', upload.url.href, upload.tenantId, upload.installKey, readerInfo(),
+    config.sendEvidence === true, !!config.sendSessionTitles, config.sendFolderLabels !== false,
+    snapshot.digest,
+  ])).digest('base64');
+}
+
+export function makeBatches(state: State, tenantId: string, now: number, config: Config = {}, velocityOnly = false, acknowledged?: Set<string>): Batch[] {
   const result: Batch[] = [];
   const includeVelocity = velocityOnly || config.sendVelocity === true;
   const empty = (): Batch => ({ body: { schema: 'plimsoll.lean.usage.v1', tenantId, reader: readerInfo(), sentAt: new Date(now).toISOString(), hours: [], sessions: [], seats: [] }, keys: [], velocityKeys: [], sdkKeys: [] });
@@ -52,7 +78,9 @@ export function makeBatches(state: State, tenantId: string, now: number, config:
   };
   if (!velocityOnly) for (const key of Object.keys(state.pending)) if (state.hours[key]) append('hours', state.hours[key], key);
   if (!velocityOnly && state.metadataPending) {
-    for (const session of Object.values(state.sessions)) append('sessions', session);
+    for (const session of Object.values(state.sessions)) {
+      if (!acknowledged || !acknowledged.has(sessionHash(session))) append('sessions', session);
+    }
     for (const seat of Object.values(state.seats)) append('seats', seat);
   }
   if (!velocityOnly) for (const [day, id, row] of sdkRows(state, true)) {
@@ -130,7 +158,7 @@ export function uploadError(error: unknown): string {
   return /^(upload_http_\d+|upload_network_error|upload_deadline|invalid_upload_response|invalid_endpoint|endpoint_origin_mismatch|insecure_endpoint|row_too_large|invalid_credentials)$/.test(code) ? code : 'credentials_unavailable';
 }
 
-export async function sendPending(state: State, config: Config, options: { home: string; now: number; velocityOnly?: boolean }): Promise<number> {
+export async function sendPending(state: State, config: Config, options: { home: string; now: number; velocityOnly?: boolean; previous?: SessionSnapshot }): Promise<number> {
   const includeVelocity = options.velocityOnly === true || config.sendVelocity === true;
   const hasPending = options.velocityOnly ? Object.keys(state.velocityPending ?? {}).length > 0 : Object.keys(state.pending).length > 0 || state.metadataPending || (includeVelocity && Object.keys(state.velocityPending ?? {}).length > 0)
     || !sdkRows(state, true).next().done;
@@ -138,9 +166,16 @@ export async function sendPending(state: State, config: Config, options: { home:
   let sent = 0;
   try {
     const upload = openUpload(config, options.home), runDeadline = Date.now() + 120_000;
-    const batches = makeBatches(state, upload.tenantId, options.now, config, options.velocityOnly === true);
-    if (!options.velocityOnly && state.metadataPending && !batches.some(b => b.clearsMetadata)) {
+    const metadata = !options.velocityOnly && state.metadataPending;
+    const previous = metadata ? options.previous : undefined;
+    const acknowledged = previous && state.sessionAck === receipt(upload, config, previous) ? previous.rows : undefined;
+    const batches = makeBatches(state, upload.tenantId, options.now, config, options.velocityOnly === true, acknowledged);
+    const acceptMetadata = () => {
       state.metadataPending = false;
+      if (metadata) state.sessionAck = receipt(upload, config, sessionSnapshot(state, false));
+    };
+    if (!options.velocityOnly && state.metadataPending && !batches.some(b => b.clearsMetadata)) {
+      acceptMetadata();
     }
     for (const batch of batches) {
       const nowMs = Date.now();
@@ -152,7 +187,7 @@ export async function sendPending(state: State, config: Config, options: { home:
       for (const [day, id] of batch.sdkKeys) {
         const row = sdkGet(state, day, id)!; row[6] = false; sdkPut(state, day, id, row);
       }
-      if (batch.clearsMetadata) state.metadataPending = false;
+      if (batch.clearsMetadata) acceptMetadata();
       sent += batch.body.hours.length + (batch.body.velocity?.length ?? 0);
       state.lastSend = new Date(options.now).toISOString();
     }

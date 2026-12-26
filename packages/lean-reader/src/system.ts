@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { scan, emptyState } from './reader.js';
-import { sendPending } from './transport.js';
+import { previousSessions, sendPending } from './transport.js';
 import { peakMemory, MAX_STATE, HEAP_MB, type State, type Config, type Options } from './types.js';
 import { saveJson } from './state-json.js';
 import { discover } from './discovery.js';
@@ -130,6 +130,10 @@ export async function runPass(options: Options = {}) {
     // discovery pass intentionally filters those files for the five-second
     // incremental run, so do not replace the replay traversal with it.
     const velocityOnly = options.velocityOnly === true || options.command === 'velocity-backfill';
+    // A retry, backfill, explicit state or dry run cannot assume delivery. Capture
+    // the prior state before scan mutates it, without opening upload credentials.
+    const previous = !velocityOnly && !options.state && !options.backfill &&
+      (options.command ?? 'run') === 'run' && !(options.dryRun ?? config.dryRun) ? previousSessions(state) : undefined;
     const discovered = options.discovered ?? (velocityOnly ? undefined : await discover({ ...options, home, now, config }));
     mark('discoverMs');
     if (state.sdk || discovered?.some(root => root.aggregate)) attachSdkStore(state, file);
@@ -144,7 +148,7 @@ export async function runPass(options: Options = {}) {
     result.stats.stateBytes = saveState(file, result.state);
     journal?.clear();
     mark('saveMs');
-    if (!(options.dryRun ?? config.dryRun)) result.stats.sent = await sendPending(result.state, config, { home, now, velocityOnly: options.velocityOnly === true || options.command === 'velocity-backfill' });
+    if (!(options.dryRun ?? config.dryRun)) result.stats.sent = await sendPending(result.state, config, { home, now, previous, velocityOnly: options.velocityOnly === true || options.command === 'velocity-backfill' });
     mark('sendMs');
     if (result.state.lastError) result.stats.errors++;
     result.stats.timing = timing;
