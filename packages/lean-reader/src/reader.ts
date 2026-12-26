@@ -1,3 +1,4 @@
+import { codexHeader } from './codex-header.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -656,6 +657,23 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
         flushStaleAg();
         if (tracked.offset === sourceSize && !velocityOnly) { remember(tracked.mtime); continue; }
         const from = tracked.offset;
+        // A prior reader could persist the copied parent as its own parent.
+        // On the next append, recover only the identity of that file's owner.
+        // Leave measured usage, event IDs, baseline counters and offsets intact.
+        if (root.tool === 'codex' && from && ctx.session && ctx.parentSessionKey === ctx.session) {
+          const savedOwner = ctx.session;
+          const header = readLines(sourcePath, 0, from, r => {
+            const p = r.payload ?? {};
+            if (r.type !== 'session_meta' || !p.id || p.id === savedOwner || p.parent_thread_id !== savedOwner) return false;
+            if (!codexHeader(ctx, p)) return false;
+            ctx.account = p.creator_account_id ? accountKey(p.creator_account_id) : getAccount();
+            ctx.entrypoint = p.originator === undefined ? null : lower(p.originator);
+            if (evidence) codexHeader(evidenceContext, p);
+            return false;
+          });
+          stats.bytesRead += header.bytes;
+          ledger.note(root.tool, file, header.bytes, 0, 'replay');
+        }
         const result = readLines(sourcePath, from, sourceSize, (r, recordEnd) => {
           if (root.tool === 'antigravity') {
             ctx.session = path.basename(path.dirname(path.dirname(path.dirname(file))));
@@ -760,12 +778,11 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
           if (r.type === 'response_item' && (typeof p.type === 'string' && (p.type.endsWith('_call_output') || p.type === 'tool_search_output' || (p.type === 'message' && p.role === 'user'))) && Number.isFinite(eventTime)) ctx.lastInputAt = eventTime;
           if (r.type === 'response_item' && ['function_call', 'custom_tool_call'].includes(p.type)) markAction(ctx, p.name, root.tool);
           if (r.type === 'session_meta') {
-            ctx.cwd = string(p.cwd, 4096) || ctx.cwd; ctx.session = string(p.id || p.session_id) || ctx.session;
+            if (!codexHeader(ctx, p)) return;
+            ctx.cwd = string(p.cwd, 4096) || ctx.cwd;
             if (p.creator_account_id) ctx.account = accountKey(p.creator_account_id);
             ctx.model = string(p.base_instructions?.provenance?.model) || ctx.model;
             if (p.originator !== undefined) ctx.entrypoint = lower(p.originator);
-            const parent = p.parentSessionKey ?? p.parent_session_id ?? p.parent_thread_id;
-            if (parent !== undefined) ctx.parentSessionKey = typeof parent === 'string' && parent ? parent.slice(0, 200) : null;
           } else if (r.type === 'turn_context') {
             ctx.model = string(p.model) || ctx.model; ctx.cwd = string(p.cwd, 4096) || ctx.cwd;
             if (p.effort !== undefined) ctx.effort = lower(p.effort);

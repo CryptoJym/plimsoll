@@ -1,3 +1,4 @@
+import { codexHeader } from './codex-header.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -238,8 +239,8 @@ export class Evidence {
       if (typeof record.sessionId === 'string') ctx.session = record.sessionId.slice(0, 512);
       if (Object.hasOwn(record, 'gitBranch')) ctx.gitBranch = branchName(record.gitBranch);
     } else if (record.type === 'session_meta' || record.type === 'turn_context') {
+      if (record.type === 'session_meta' && !codexHeader(ctx, p)) return;
       if (typeof p.cwd === 'string') ctx.cwd = p.cwd.slice(0, 4096);
-      if (record.type === 'session_meta') ctx.session = String(p.id ?? p.session_id ?? ctx.session).slice(0, 512);
       if (p.git && Object.hasOwn(p.git, 'branch')) ctx.gitBranch = branchName(p.git.branch);
     }
     if (typeof record.timestamp === 'string' && Number.isFinite(Date.parse(record.timestamp))) ctx.time = Date.parse(record.timestamp);

@@ -4,7 +4,11 @@ import crypto from 'node:crypto';
 
 // State consists of plain JSON values. Stream its encoding so budget checks and
 // the two atomic saves do not each allocate another multi-megabyte state string.
-function encode(value: any, emit: (piece: string) => void): void {
+// Each checkpoint and every size check traverses these same large maps.
+// Serialize one bounded row at a time using V8's JSON encoder. Never concatenate
+// the whole map, the whole state, a growing fallback ledger or a packed index.
+const rowTables = new Set(['files', 'sessions', 'hours', 'velocity', 'settled', 'evidence']);
+function encode(value: any, emit: (piece: string) => void, depth = 0, rows = false): void {
   if (value && typeof value === 'object') {
     const array = Array.isArray(value);
     emit(array ? '[' : '{');
@@ -13,7 +17,13 @@ function encode(value: any, emit: (piece: string) => void): void {
       if (!first) emit(',');
       first = false;
       if (!array) { emit(JSON.stringify(key)); emit(':'); }
-      encode(value[key], emit);
+      const next = value[key];
+      if (rows && next && typeof next === 'object' && !next.velocityFallback &&
+        (!next.fallback || !Object.keys(next.fallback).length) && !(next.title?.length > 65536)) {
+        emit(JSON.stringify(next));
+      } else {
+        encode(next, emit, depth + 1, depth === 0 && typeof key === 'string' && rowTables.has(key));
+      }
     };
     if (array) { for (let i = 0; i < value.length; i++) entry(i); }
     else { for (const key in value) if (Object.hasOwn(value, key) && value[key] !== undefined) entry(key); }
