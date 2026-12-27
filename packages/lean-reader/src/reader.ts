@@ -292,6 +292,50 @@ function claudeAccount(root: string, home: string, env: Record<string, string | 
   return ['.claude-seats', '.claude-accounts'].some(parent => path.dirname(config) === path.join(realHome, parent)) ? accounts.resolve(path.basename(config)) : 'unknown';
 }
 
+// A token-backed T3 seat can retain expired login metadata from another seat.
+// Use the managed account only for a unique native session whose actual T3
+// attempts agree with the named wrapper. Keep the ordinary CLI rule otherwise.
+// Called lazily on new assistant usage, at most once per conflicting root.
+function managedClaudeSessions(root: string, home: string, prior: string, accounts: Accounts):
+    { account: string; sessions: Set<string> } | undefined {
+  const folder = path.dirname(root), slug = path.basename(folder);
+  if (prior === 'unknown' || path.basename(root) !== 'projects' || !/^[a-z0-9-]+$/.test(slug)) return;
+  const account = accounts.resolve(slug);
+  if (account === 'unknown' || account === prior) return;
+  let db: any;
+  try {
+    const user = fs.realpathSync(home);
+    if (path.dirname(folder) !== path.join(user, '.claude-seats')) return;
+    const owner = 'claude-' + slug, prefix = 'providerInstances.' + owner + '.';
+    const folderT3 = path.join(user, '.t3/userdata');
+    const info = readJsonFields(path.join(folderT3, 'settings.json'),
+      ['driver', 'enabled', 'config.homePath', 'config.binaryPath'].map(k => prefix + k), 4 * 1024 * 1024)?.providerInstances?.[owner];
+    const shim = path.join(user, '.t3/providers/claude-launch', slug);
+    if (info?.driver !== 'claudeAgent' || info.enabled !== true || info.config?.homePath !== folder || info.config?.binaryPath !== shim) return;
+    const stat = fs.lstatSync(shim);
+    if (!stat.isFile() || stat.size > 512 || fs.readFileSync(shim, 'utf8').trim() !==
+      '#!/bin/sh\nexec "$HOME/.t3/providers/claude-launch/launch" ' + slug + ' "$@"') return;
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as any;
+    db = new DatabaseSync(path.join(folderT3, 'statev2.sqlite'), { readOnly: true });
+    const rows = db.prepare(`
+      WITH unique_sessions AS (
+        SELECT json_extract(payload_json,'$.nativeThreadRef.nativeId') AS native,
+               min(thread_id) AS thread
+        FROM orchestration_v2_projection_provider_threads
+        GROUP BY native
+        HAVING count(*) = 1 AND min(provider_instance_id) = ?
+      )
+      SELECT native FROM unique_sessions s
+      WHERE typeof(native) = 'text' AND length(native) > 0
+        AND EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a WHERE a.thread_id = s.thread)
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_run_attempts a
+                        WHERE a.thread_id = s.thread AND a.provider_instance_id IS NOT ?)
+    `).all(owner, owner);
+    return { account, sessions: new Set<string>(rows.map((row: { native: string }) => row.native)) };
+  } catch { return; }
+  finally { try { db?.close(); } catch { /* The projection is optional. */ } }
+}
+
 const T3_AG_ROOT = /(?:^|\/)\.t3\/userdata\/providers\/antigravity\/([0-9a-f]{64})\/antigravity-acp\/brain$/i;
 function t3AntigravityProfiles(home: string): Map<string, string> {
   const map = new Map<string, string>();
@@ -540,6 +584,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
     aggregate = root.aggregate === true && root.tool === 'claude_code';
     if (aggregate && !velocityOnly) continue;
     let rootAccount: string | undefined;
+    let checkedClaude = false, managedClaude: ReturnType<typeof managedClaudeSessions>;
     const getAccount = () => {
       if (rootAccount !== undefined) return rootAccount;
       if (root.tool === 'antigravity') {
@@ -551,6 +596,15 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
         return rootAccount = id ? accountKey(id) : 'grok:unknown';
       }
       return rootAccount = root.tool === 'claude_code' ? claudeAccount(root.path, home, options.env ?? process.env, accounts) : 'unknown';
+    };
+    const claudeSessionAccount = (session: string) => {
+      const local = getAccount();
+      if (!session || aggregate || local === 'unknown') return local;
+      if (!checkedClaude) {
+        managedClaude = managedClaudeSessions(root.path, home, local, accounts);
+        checkedClaude = true;
+      }
+      return managedClaude?.sessions.has(session) ? managedClaude.account : local;
     };
     for (const { file, stat: discoveredStat } of root.files ?? files(root.path, visited, startHour, root.tool, home, velocityOnly)) {
       if (root.tool === 'codex' && !path.basename(file).startsWith('rollout-')) continue;
@@ -621,7 +675,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
         if (evidence) projects.rememberFolder(evidenceContext.cwd, root.tool, evidenceContext.session, evidenceContext.time ?? 0);
         else projects.rememberFolder(ctx.cwd, root.tool, ctx.session, at);
       };
-      if (root.tool === 'claude_code') ctx.account = getAccount();
+      if (root.tool === 'claude_code' && ctx.account !== getAccount()) ctx.account = claudeSessionAccount(ctx.session);
       if (root.tool === 'antigravity' && (!ctx.account || ctx.account === 'unknown' || ctx.account === 'antigravity:default')) ctx.account = getAccount();
       // Archived files are immutable in ordinary passes; avoid decoding them
       // again when their source metadata has not changed. A velocity replay
@@ -751,6 +805,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
             if (r.type !== 'assistant' || !r.timestamp || !r.message?.usage) return;
             const msg = r.message, usage = msg.usage;
             ctx.model = string(msg.model) || 'unknown'; ctx.cwd = string(r.cwd, 4096); ctx.session = string(r.sessionId);
+            if (!aggregate && getAccount() !== 'unknown') ctx.account = claudeSessionAccount(ctx.session);
             const tier = lower(usage.service_tier), effort = lower(r.effort ?? r.perTurnEffort), reasoning = integer(usage.output_tokens_details?.thinking_tokens);
             const time = Date.parse(r.timestamp), base = Math.max(ctx.lastInputAt ?? -Infinity, ctx.lastReplyAt ?? -Infinity), dur = Number.isFinite(base) ? (time - base) / 1000 : NaN;
             let accepted = false;
