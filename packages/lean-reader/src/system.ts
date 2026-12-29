@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { scan, emptyState } from './reader.js';
+import { scan, emptyState, roots, files } from './reader.js';
 import { previousSessions, sendPending } from './transport.js';
-import { peakMemory, MAX_STATE, HEAP_MB, type State, type Config, type Options } from './types.js';
+import { peakMemory, HOUR, WINDOW, MAX_STATE, HEAP_MB, type State, type Config, type Options, type Source, type SourceFile, type UploadReceipt } from './types.js';
 import { saveJson } from './state-json.js';
 import { discover } from './discovery.js';
 import { allowancePass } from './allowance.js';
@@ -106,12 +106,68 @@ function log(home: string, row: unknown) {
   try { if (fs.statSync(file).size + Buffer.byteLength(line) > 5_000_000) fs.renameSync(file, file + '.1'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   fs.appendFileSync(file, line, { mode: 0o600 });
 }
+// records-5. The existing collector reads these local sources for Velocity only.
+// No new roots, seats, sessions, evidence or usage enter uploader state.
+export function localT3Usage(home: string, dir: string, now: number): { files: number; rows: number; hit: boolean } {
+  const file = path.join(dir, 't3-codex-velocity.json');
+  const schema = 'lean.local-t3-codex/1';
+  const config: Config = {
+    rootsOnly: true,
+    roots: [{ tool: 'codex', path: '~/.t3/providers/synced-codex/*/sessions' }],
+    sendSessionTitles: false,
+    sendFolderLabels: false,
+    sendEvidence: false,
+    dryRun: true,
+  };
+  const cutoff = Math.floor((now - WINDOW) / HOUR) * HOUR;
+  const visited = new Set<string>(), inputs: Source[] = [], marks: [string, number, number, number, number][] = [];
+  let resolvedHome = home;
+  try { resolvedHome = fs.realpathSync(home); } catch { /* Missing home falls back to literal path. */ }
+  const parent = path.join(resolvedHome, '.t3/providers/synced-codex') + path.sep;
+  for (const root of roots(home, {}, config)) {
+    if (!root.path.startsWith(parent)) continue;
+    const entries: SourceFile[] = [];
+    for (const entry of files(root.path, visited, cutoff, 'codex', home)) {
+      const stat = entry.stat ?? fs.statSync(entry.file);
+      if (stat.mtimeMs < cutoff || !entry.file.startsWith(parent)) continue;
+      marks.push([entry.file, stat.dev, stat.ino, stat.size, stat.mtimeMs]);
+      entries.push({ file: entry.file, stat });
+    }
+    if (entries.length) inputs.push({ ...root, files: entries });
+  }
+  const fingerprint = crypto.createHash('sha256').update(JSON.stringify([cutoff, marks])).digest('hex');
+  let prior: { schema?: unknown; fingerprint?: unknown; rows?: unknown } | undefined;
+  try {
+    if (fs.statSync(file).size <= MAX_STATE) prior = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch { /* Missing or corrupt sidecar is rebuilt locally. */ }
+  const hit = prior?.schema === schema && prior.fingerprint === fingerprint && Array.isArray(prior.rows);
+  let rows: Record<string, unknown>[];
+  if (hit) {
+    rows = prior!.rows as Record<string, unknown>[];
+  } else {
+    const result = scan({ home, env: {}, now, config, discovered: inputs });
+    if (result.stats.errors) throw new Error('source_unreadable');
+    const velocityFields = [
+      'hour', 'tool', 'accountKey', 'model', 'sessionKey', 'tier', 'effort',
+      'replies', 'freshInput', 'cacheRead', 'cacheWrite', 'output', 'reasoning', 'timed',
+      'sOut', 'sDur', 'sOutDur', 'sOut2', 'sDur2', 'hist', 'turns', 'turnMs', 'ttftMs', 'ttftN',
+    ] as const;
+    rows = Object.values(result.state.velocity)
+      .filter(r => r.tool === 'codex' && r.sessionKey)
+      .map(r => Object.fromEntries(velocityFields.filter(k => k in r).map(k => [k, r[k]])));
+  }
+  saveJson(file, { schema, fingerprint, checkedAt: now, rows }, MAX_STATE);
+  return { files: marks.length, rows: rows.length, hit };
+}
+
 export async function runPass(options: Options = {}) {
   const started = performance.now(), home = options.home ?? os.homedir(), now = options.now ?? Date.now(), config = options.config ?? {};
   const dir = options.stateDir ?? stateDirectory(home), file = path.join(dir, 'state.json');
   const release = acquireLock(path.join(dir, 'reader.lock'));
   // Phase times for the log line: a slow pass says where its time went.
   const timing: Record<string, number> = {};
+  const uploads: UploadReceipt[] = [];
+  const discoveryMs: Record<string, number> = {};
   let last = performance.now();
   const mark = (phase: string) => { const at = performance.now(); timing[phase] = Math.round(at - last); last = at; };
   let journal: ReturnType<typeof sdkJournal> | undefined;
@@ -134,7 +190,9 @@ export async function runPass(options: Options = {}) {
     // the prior state before scan mutates it, without opening upload credentials.
     const previous = !velocityOnly && !options.state && !options.backfill &&
       (options.command ?? 'run') === 'run' && !(options.dryRun ?? config.dryRun) ? previousSessions(state) : undefined;
-    const discovered = options.discovered ?? (velocityOnly ? undefined : await discover({ ...options, home, now, config }));
+    const discovered = options.discovered ?? (velocityOnly ? undefined : await discover({ ...options, home, now, config }, (phase, elapsed) => {
+      discoveryMs[phase] = (discoveryMs[phase] ?? 0) + elapsed;
+    }));
     mark('discoverMs');
     if (state.sdk || discovered?.some(root => root.aggregate)) attachSdkStore(state, file);
     store = sdkStore(state);
@@ -148,18 +206,25 @@ export async function runPass(options: Options = {}) {
     result.stats.stateBytes = saveState(file, result.state);
     journal?.clear();
     mark('saveMs');
-    if (!(options.dryRun ?? config.dryRun)) result.stats.sent = await sendPending(result.state, config, { home, now, previous, velocityOnly: options.velocityOnly === true || options.command === 'velocity-backfill' });
+    if (!(options.dryRun ?? config.dryRun)) result.stats.sent = await sendPending(result.state, config, { home, now, previous, receipts: uploads, velocityOnly: options.velocityOnly === true || options.command === 'velocity-backfill' });
     mark('sendMs');
+    if (!velocityOnly && (options.command ?? 'run') === 'run' && !(options.dryRun ?? config.dryRun)) {
+      try {
+        result.stats.t3Local = localT3Usage(home, dir, now);
+      } catch {
+        result.stats.t3Local = { error: 'source_unreadable' };
+      }
+    }
     if (result.state.lastError) result.stats.errors++;
     result.stats.timing = timing;
     result.stats.milliseconds = performance.now() - started; result.stats.peakMemoryBytes = peakMemory();
     result.state.footprint = { milliseconds: result.stats.milliseconds, peakMemoryBytes: result.stats.peakMemoryBytes, stateBytes: result.stats.stateBytes };
     result.stats.stateBytes = saveState(file, result.state);
-    log(home, { at: new Date(now).toISOString(), ...result.stats, error: result.state.lastError });
+    log(home, { at: new Date(now).toISOString(), ...result.stats, discoveryMs, uploads, error: result.state.lastError });
     return result;
   } catch (error) {
     const reason = error instanceof Error && ['state_capacity', 'invalid_state', 'invalid_window', 'source_unreadable'].includes(error.message) ? error.message : 'reader_error';
-    try { log(home, { at: new Date(now).toISOString(), files: 0, bytesRead: 0, rows: 0, sent: 0, errors: 1, milliseconds: performance.now() - started, peakMemoryBytes: peakMemory(), timing, error: reason }); } catch { /* Preserve the original failure. */ }
+    try { log(home, { at: new Date(now).toISOString(), files: 0, bytesRead: 0, rows: 0, sent: 0, errors: 1, milliseconds: performance.now() - started, peakMemoryBytes: peakMemory(), timing, discoveryMs, uploads, error: reason }); } catch { /* Preserve the original failure. */ }
     throw new Error(reason);
   } finally { journal?.close(); store?.close(); release(); }
 }

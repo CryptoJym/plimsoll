@@ -74,7 +74,9 @@ export type SdkWalkStats = { roots: number; dirs: number; indexed: number; stat:
 export type SdkWalker = { files(root: string, visited: Set<string>, since: number, home: string): Iterable<SourceFile>; stats(): SdkWalkStats };
 /** Where a pass read its bytes; reader.log carries it with every pass. */
 export type ReadSummary = { sources: Record<string, { files: number; read: number; bytes: number; settled?: number }>; top: ReadEntry[]; sdk?: SdkWalkStats & { readMs: number } };
-export type Stats = { files: number; bytesRead: number; rows: number; sent: number; errors: number; milliseconds: number; peakMemoryBytes: number; stateBytes: number; read?: ReadSummary; timing?: Record<string, number> };
+export type LocalT3Stats = { files: number; rows: number; hit: boolean } | { error: string };
+export type UploadReceipt = { startedAt: number; endedAt: number; outcome: 'ack' | 'failed'; wire: string; content: string; hours: number; velocity: number; sessions: number; seats: number };
+export type Stats = { files: number; bytesRead: number; rows: number; sent: number; errors: number; milliseconds: number; peakMemoryBytes: number; stateBytes: number; read?: ReadSummary; t3Local?: LocalT3Stats; timing?: Record<string, number> };
 export const HOUR = 3_600_000;
 export const WINDOW = 8 * 24 * HOUR;
 // A settled cursor outlives its last sighting by Claude's 30-day transcript retention.

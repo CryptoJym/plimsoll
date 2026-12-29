@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import type { Config, State, Hour, Session, Seat, Velocity } from './types.js';
+import type { Config, State, Hour, Session, Seat, UploadReceipt, Velocity } from './types.js';
 import { expand } from './reader.js';
 import { branchName, topRepositories } from './evidence.js';
 import { sdkHours, sdkSession } from './sdk.js';
@@ -158,7 +158,7 @@ export function uploadError(error: unknown): string {
   return /^(upload_http_\d+|upload_network_error|upload_deadline|invalid_upload_response|invalid_endpoint|endpoint_origin_mismatch|insecure_endpoint|row_too_large|invalid_credentials)$/.test(code) ? code : 'credentials_unavailable';
 }
 
-export async function sendPending(state: State, config: Config, options: { home: string; now: number; velocityOnly?: boolean; previous?: SessionSnapshot }): Promise<number> {
+export async function sendPending(state: State, config: Config, options: { home: string; now: number; velocityOnly?: boolean; previous?: SessionSnapshot; receipts?: UploadReceipt[] }): Promise<number> {
   const includeVelocity = options.velocityOnly === true || config.sendVelocity === true;
   const hasPending = options.velocityOnly ? Object.keys(state.velocityPending ?? {}).length > 0 : Object.keys(state.pending).length > 0 || state.metadataPending || (includeVelocity && Object.keys(state.velocityPending ?? {}).length > 0)
     || !sdkRows(state, true).next().done;
@@ -181,7 +181,28 @@ export async function sendPending(state: State, config: Config, options: { home:
       const nowMs = Date.now();
       if (nowMs >= runDeadline) throw new Error('upload_deadline');
       const batchDeadline = Math.min(runDeadline, nowMs + 30_000);
-      await post(upload.url, JSON.stringify(batch.body), upload.installKey, upload.secret, batchDeadline);
+      const wire = JSON.stringify(batch.body);
+      const startedAt = Date.now();
+      let outcome: 'ack' | 'failed' = 'failed';
+      try {
+        await post(upload.url, wire, upload.installKey, upload.secret, batchDeadline);
+        outcome = 'ack';
+      } finally {
+        // Preserve the attempted bytes and compare retries without the envelope clock.
+        // Observation is private to the local log and cannot change a POST's result.
+        try {
+          if (options.receipts) {
+            const { sentAt: _sentAt, ...content } = batch.body as Record<string, any>;
+            const sha = (text: string) => crypto.createHash('sha256').update(text).digest('hex');
+            options.receipts.push({
+              startedAt, endedAt: Date.now(), outcome,
+              wire: sha(wire), content: sha(JSON.stringify(content)),
+              hours: content.hours?.length ?? 0, velocity: content.velocity?.length ?? 0,
+              sessions: content.sessions?.length ?? 0, seats: content.seats?.length ?? 0,
+            });
+          }
+        } catch { /* Observation never affects delivery. */ }
+      }
       for (const key of batch.keys) delete state.pending[key];
       for (const key of batch.velocityKeys) delete state.velocityPending[key];
       for (const [day, id] of batch.sdkKeys) {

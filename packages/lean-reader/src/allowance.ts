@@ -58,9 +58,11 @@ function signedInOf(account: any): { signedIn: boolean | null; authState: string
   const diagnostics = account?.source?.diagnostics ?? {};
   return { signedIn: flag(diagnostics.authLoggedIn) ?? flag(account?.identity?.authenticated), authState: token(diagnostics.authState) };
 }
-/** When the snapshot was taken: the file's own time, else the account's newest reading. */
+/** When the snapshot was taken: the file's own time, else the account's newest reading.
+ * Combined Codex/Claude snapshots can refresh providers on separate cadences, so Claude
+ * always takes its own observed timestamps instead of the file-level generatedAt. */
 function snapshotAt(data: any, account: any): string | null {
-  const own = instant(data?.generatedAt);
+  const own = account?.provider === 'claude' ? null : instant(data?.generatedAt);
   if (own) return own;
   const times = [account?.identity?.observedAt, account?.resetCredits?.observedAt,
     ...(Array.isArray(account?.quotaBuckets) ? account.quotaBuckets.flatMap((bucket: any) => [bucket?.observedAt,
@@ -78,7 +80,21 @@ function claudeKeys(home: string, env: Record<string, string | undefined>): Map<
  * by its provider account ID and a Claude account by the profile its email
  * matches, the same keys usage hours and seats carry; an account with no key
  * is listed without rows. */
-export function nativeAccounts(file: string, home: string, env: Record<string, string | undefined>): NativeAccount[] | null {
+/** Prefer the native account clock over independent activity in a combined snapshot. */
+function claudeReadingStatus(claude: boolean, observedAt: string | null, state: string | null, now: number | undefined, maxAgeSeconds: unknown): { observedAt: string | null; state: string | null; stale: boolean } {
+  if (!claude || !observedAt || now === undefined || /^off$|^paus(?:ed|ing)$|^cancelled$|^disabled$|^retired$/i.test(state ?? '')) {
+    return { observedAt, state, stale: false };
+  }
+  // The key reader uses up to 15 minutes. Honor any shorter native freshness bound.
+  const seconds = typeof maxAgeSeconds === 'number' && Number.isSafeInteger(maxAgeSeconds) && maxAgeSeconds > 0 ? Math.min(maxAgeSeconds, 900) : 900;
+  const observation = Date.parse(observedAt);
+  const expires = observation + 1000 * seconds;
+  if (observation > now + 5000) return { observedAt: null, state, stale: false };
+  if (now < expires) return { observedAt, state, stale: false };
+  // Emit one stale status at the expiry time. Keep the actual timestamps on quota rows.
+  return { observedAt: new Date(expires).toISOString(), state: 'DEGRADED', stale: true };
+}
+export function nativeAccounts(file: string, home: string, env: Record<string, string | undefined>, now?: number): NativeAccount[] | null {
   let data: any;
   try {
     if (fs.statSync(file).size > MAX_NATIVE) throw new Error('allowance_unreadable');
@@ -111,10 +127,17 @@ export function nativeAccounts(file: string, home: string, env: Record<string, s
           exhausted: typeof window.exhausted === 'boolean' ? window.exhausted : bucket.exhausted === true, accountState: state, observedAt });
       }
     }
-    const observedAt = key === 'unknown' ? null : snapshotAt(data, account);
-    const status: AccountStatusRow | null = key === 'unknown' || !observedAt ? null
-      : { tool, accountKey: key, observedAt, accountState: state, ...signedInOf(account), resets: resetsOf(account), credits: creditsOf(account) };
-    result.push({ tool, accountKey: key === 'unknown' ? null : key, state, rows, status });
+    const { observedAt, state: reportedState, stale } = claudeReadingStatus(
+      tool === 'claude_code', key === 'unknown' ? null : snapshotAt(data, account),
+      state, now, account?.source?.maxAgeSeconds,
+    );
+    const reportedDetails = stale
+      ? { signedIn: null, authState: 'measurement_stale', resets: null, credits: null }
+      : { ...signedInOf(account), resets: resetsOf(account), credits: creditsOf(account) };
+    const status: AccountStatusRow | null = observedAt
+      ? { tool, accountKey: key, observedAt, accountState: reportedState, ...reportedDetails }
+      : null;
+    result.push({ tool, accountKey: key === 'unknown' ? null : key, state: reportedState, rows, status });
   }
   return result;
 }
@@ -240,7 +263,7 @@ export async function allowancePass(options: { home: string; env: Record<string,
   if (!options.config.allowanceFile) return 0;
   const file = outboxFile(options.stateDir), outbox = readOutbox(file);
   try {
-    const accounts = nativeAccounts(expand(options.config.allowanceFile, options.home), options.home, options.env);
+    const accounts = nativeAccounts(expand(options.config.allowanceFile, options.home), options.home, options.env, options.now);
     if (accounts) queueAllowance(outbox, accounts, options.now);
     outbox.readError = accounts ? null : 'allowance_missing';
   } catch { outbox.readError = 'allowance_unreadable'; }

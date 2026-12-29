@@ -16,24 +16,17 @@ async function files(root: string, visited: Set<string>, since: number, tool: To
       if (visited.has(key)) return [];
       visited.add(key);
       const names = (await fs.promises.readdir(root)).filter(n => !n.startsWith('.')).sort();
-      let pending: Promise<void>[] = [];
-      const flush = async () => {
-        const results = await Promise.allSettled(pending); pending = [];
-        for (const result of results) if (result.status === 'rejected') throw result.reason;
-      };
-      try {
-        for (const name of names) {
+      const namesToRead = names.values();
+      const read = async () => {
+        for (const name of namesToRead) {
           const candidate = path.join(root, name, '.system_generated', 'logs', 'transcript.jsonl');
-          pending.push((async () => {
-            try {
-              const s = await fs.promises.stat(candidate);
-              if (s.isFile() && s.mtimeMs >= since) out.push({ file: candidate, stat: s });
-            } catch { /* Missing conversation transcript is skipped. */ }
-          })());
-          if (pending.length === 4) await flush();
+          try {
+            const s = await fs.promises.stat(candidate);
+            if (s.isFile() && s.mtimeMs >= since) out.push({ file: candidate, stat: s });
+          } catch { /* Missing conversation transcript is skipped. */ }
         }
-        await flush();
-      } finally { await Promise.allSettled(pending); }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, names.length) }, read));
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('source_unreadable'); }
     out.sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
     return out;
@@ -82,15 +75,24 @@ async function files(root: string, visited: Set<string>, since: number, tool: To
   return result;
 }
 
-export async function discover(options: Options & { home: string; now: number }): Promise<Source[]> {
+export async function discover(options: Options & { home: string; now: number }, report?: (phase: string, elapsed: number) => void): Promise<Source[]> {
   const since = options.since ? Date.parse(options.since) : Math.floor((options.now - WINDOW) / HOUR) * HOUR;
   const until = options.until ? Date.parse(options.until) : options.now + HOUR;
   if (!Number.isFinite(since) || !Number.isFinite(until) || since >= until) throw new Error('invalid_window');
   const visited = new Set<string>(), result: Source[] = [];
-  for (const root of roots(options.home, options.env ?? process.env, options.config ?? {})) {
+  const started = performance.now();
+  const listedRoots = roots(options.home, options.env ?? process.env, options.config ?? {});
+  report?.('roots', performance.now() - started);
+  for (const root of listedRoots) {
     // Many short-lived SDK transcripts: enumerate one root at a time in scan,
     // rather than retain every file's Stats until the whole pass completes.
-    result.push(root.aggregate ? root : { ...root, files: await files(root.path, visited, Math.floor(since / HOUR) * HOUR, root.tool, options.home) });
+    if (root.aggregate) { result.push(root); continue; }
+    const rootStarted = performance.now();
+    try {
+      result.push({ ...root, files: await files(root.path, visited, Math.floor(since / HOUR) * HOUR, root.tool, options.home) });
+    } finally {
+      report?.(root.tool, performance.now() - rootStarted);
+    }
   }
   return result;
 }

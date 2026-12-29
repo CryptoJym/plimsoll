@@ -103,7 +103,7 @@ function archivedRollout(name: string, since: number): boolean {
 export const remoteCopy = (tool: Tool, name: string): boolean =>
   tool === 'claude_code' && /^ssh-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(name);
 
-function* files(root: string, visited: Set<string>, since: number, tool: Tool, home: string, includeArchived = false, resolved = resolvedPath(root)): Generator<{ file: string; stat: fs.Stats }> {
+export function* files(root: string, visited: Set<string>, since: number, tool: Tool, home: string, includeArchived = false, resolved = resolvedPath(root)): Generator<{ file: string; stat: fs.Stats }> {
   // Any configured source can be symlinked into a macOS protected folder.
   // stat() is safe there, but opening a directory or file can block forever
   // while the OS waits for user/iCloud permission. Keep the whole traversal

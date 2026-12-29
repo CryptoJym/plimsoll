@@ -39,8 +39,14 @@ export function grokSummary(file: string, home: string): GrokSummary {
 }
 
 export function grokFile(file: string, home: string): boolean {
-  if (path.basename(file) !== 'updates.jsonl' || protectedPath(file, home)) return false;
-  try { return path.basename(fs.realpathSync(file)) === 'updates.jsonl'; } catch { return false; }
+  if (path.basename(file) !== 'updates.jsonl' || protectedPath(file, home, true)) return false;
+  try {
+    const real = fs.realpathSync(file);
+    if (path.basename(real) !== 'updates.jsonl' || protectedPath(real, home, true)) return false;
+    if (real === file) return true;
+    const viaParent = path.join(fs.realpathSync(path.dirname(file)), path.basename(file));
+    return !protectedPath(viaParent, home, true);
+  } catch { return false; }
 }
 
 export function grokTurn(record: Record<string, any>): { id: string; session: string; time: string; models: { model: string; tokens: Counts }[] } | null {
