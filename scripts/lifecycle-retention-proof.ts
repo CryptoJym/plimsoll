@@ -76,9 +76,114 @@ fs.mkdirSync(FIXTURE_PARENT, { recursive: true });
 const ROOT = fs.realpathSync(fs.mkdtempSync(path.join(FIXTURE_PARENT, "plimsoll-retention-")));
 
 const sha256 = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
-const freeBytes = (directory: string) => {
-  const stat = fs.statfsSync(directory);
-  return stat.bavail * stat.bsize;
+type PhysicalExtentMap = Record<string, Array<readonly [number, number]>>;
+
+/**
+ * Queries APFS physical byte intervals backing regular files under `roots` via
+ * F_LOG2PHYS_EXT, without following symlinks and without touching whole-volume
+ * free-space counters that unrelated processes on the Mac mutate.
+ */
+const physicalExtentsOf = (roots: readonly string[]): PhysicalExtentMap => {
+  const script = [
+    "import fcntl,json,os,stat,struct,sys",
+    "F_LOG2PHYS_EXT=65",
+    "by_dev={}",
+    "def collect_file(file_path):",
+    "    try: st=os.lstat(file_path)",
+    "    except FileNotFoundError: return",
+    "    if not stat.S_ISREG(st.st_mode) or st.st_size == 0: return",
+    "    fd=os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW)",
+    "    mapped=0",
+    "    extents=by_dev.setdefault(str(st.st_dev), [])",
+    "    try:",
+    "        size=st.st_size",
+    "        pos=0",
+    "        while pos < size:",
+    "            rem=size - pos",
+    "            raw=fcntl.fcntl(fd, F_LOG2PHYS_EXT, struct.pack('=Iqq', 0, rem, pos))",
+    "            _, contig, devoff=struct.unpack('=Iqq', raw)",
+    "            if contig <= 0:",
+    "                raise RuntimeError(f'non-positive F_LOG2PHYS_EXT contig={contig} at {pos} for {file_path}')",
+    "            step=min(contig, rem)",
+    "            if devoff >= 0:",
+    "                extents.append((devoff, devoff + step))",
+    "                mapped += step",
+    "            pos += step",
+    "    finally: os.close(fd)",
+    "    if st.st_blocks > 0 and mapped == 0:",
+    "        raise RuntimeError(f'allocated file yielded zero mapped extents: {file_path}')",
+    "for root in sys.argv[1:]:",
+    "    try: st=os.lstat(root)",
+    "    except FileNotFoundError: continue",
+    "    if stat.S_ISLNK(st.st_mode): continue",
+    "    if stat.S_ISREG(st.st_mode): collect_file(root)",
+    "    elif stat.S_ISDIR(st.st_mode):",
+    "        for dirpath, _, filenames in os.walk(root, followlinks=False):",
+    "            for name in filenames: collect_file(os.path.join(dirpath, name))",
+    "merged={}",
+    "for dev, intervals in by_dev.items():",
+    "    if not intervals: continue",
+    "    intervals.sort()",
+    "    out=[list(intervals[0])]",
+    "    for start, end in intervals[1:]:",
+    "        if start <= out[-1][1]:",
+    "            if end > out[-1][1]: out[-1][1]=end",
+    "        else: out.append([start, end])",
+    "    merged[dev]=out",
+    "print(json.dumps(merged))",
+  ].join("\n");
+  const probe = spawnSync("python3", ["-c", script, ...roots], {
+    encoding: "utf8",
+    timeout: 30_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (probe.status !== 0 || probe.error) {
+    throw new Error(`physicalExtentsOf failed: ${probe.error?.message ?? probe.stderr.trim()}`);
+  }
+  const parsed = JSON.parse(probe.stdout) as Record<string, unknown>;
+  const validated: PhysicalExtentMap = {};
+  for (const [dev, rawIntervals] of Object.entries(parsed)) {
+    if (!Array.isArray(rawIntervals)) throw new Error(`invalid extent list for device ${dev}`);
+    const intervals: Array<readonly [number, number]> = [];
+    for (const item of rawIntervals) {
+      if (!Array.isArray(item) || item.length !== 2 ||
+          !Number.isSafeInteger(item[0]) || !Number.isSafeInteger(item[1]) ||
+          item[0] < 0 || item[1] <= item[0]) {
+        throw new Error(`invalid extent interval on device ${dev}: ${JSON.stringify(item)}`);
+      }
+      intervals.push([item[0], item[1]]);
+    }
+    validated[dev] = intervals;
+  }
+  return validated;
+};
+
+/**
+ * Physical bytes present in `after` extents that were not already in `before`
+ * extents. APFS clones reuse the same (dev, physical offset) intervals so they
+ * add ~0 bytes; full byte copies and online backups allocate disjoint extents
+ * and add the copied database size.
+ */
+const newlyAllocatedPhysicalBytes = (before: PhysicalExtentMap, after: PhysicalExtentMap) => {
+  let total = 0;
+  for (const [dev, afterIntervals] of Object.entries(after)) {
+    const beforeIntervals = before[dev] ?? [];
+    let j = 0;
+    for (const [a0, a1] of afterIntervals) {
+      let cursor = a0;
+      while (j < beforeIntervals.length && beforeIntervals[j]![1] <= cursor) j += 1;
+      let k = j;
+      while (k < beforeIntervals.length && beforeIntervals[k]![0] < a1) {
+        const [b0, b1] = beforeIntervals[k]!;
+        if (b0 > cursor) total += b0 - cursor;
+        if (b1 > cursor) cursor = b1;
+        if (cursor >= a1) break;
+        k += 1;
+      }
+      if (cursor < a1) total += a1 - cursor;
+    }
+  }
+  return total;
 };
 const exists = (file: string) => fs.existsSync(file);
 const listDirectory = (directory: string) => exists(directory) ? fs.readdirSync(directory).sort() : [];
@@ -343,15 +448,16 @@ function probeFromOtherProcess(ledger: string) {
   return result.stdout.trim();
 }
 
-/** Measures the volume's free bytes consumed by each snapshot the inner adapter takes. */
+/** Measures the new physical bytes allocated in the proof's own files by each snapshot. */
 function measuring(inner: LifecycleDatabaseAdapter, samples: Array<{ method: string | null; consumed: number }>): LifecycleDatabaseAdapter {
   return {
     async snapshot(input) {
-      const before = freeBytes(path.dirname(input.destination));
+      const scope = [input.source, `${input.source}-wal`, `${input.source}-shm`, path.dirname(input.destination)];
+      const before = physicalExtentsOf(scope);
       const outcome = await inner.snapshot(input);
       samples.push({
         method: typeof outcome === "boolean" ? null : outcome.method,
-        consumed: before - freeBytes(path.dirname(input.destination)),
+        consumed: newlyAllocatedPhysicalBytes(before, physicalExtentsOf(scope)),
       });
       return outcome;
     },
@@ -444,9 +550,9 @@ async function main() {
       const operationId = `u${index + 1}`;
       appendRow(primary, `before-${operationId}`);
       digestsBefore.set(operationId, ledgerDigest(primary.ledger));
-      const before = freeBytes(primary.collector);
+      const before = physicalExtentsOf([primary.collector]);
       lastReceipt = await primary.manager().update({ operationId, artifact: primary.artifact(version) });
-      freeConsumedByUpdate.push(before - freeBytes(primary.collector));
+      freeConsumedByUpdate.push(newlyAllocatedPhysicalBytes(before, physicalExtentsOf([primary.collector])));
       sequence.push({ snapshots: primary.snapshots(), versions: primary.versions() });
     }
     check("n_plus_3_updates_leave_exactly_the_two_newest_snapshots_after_each_update",
@@ -484,8 +590,8 @@ async function main() {
       { metadata: u5Meta.database, receipt: u5.snapshot });
     check("every_sequential_update_snapshot_was_a_clone",
       ["u4", "u5"].every((id) => primary.metadata(id).database?.method === "clone"));
-    // u1 and u2 prune nothing, so their free-space change is the snapshot cost.
-    const cloneCost = Math.min(freeConsumedByUpdate[0]!, freeConsumedByUpdate[1]!);
+    // u1 and u2 prune nothing, so their newly allocated physical bytes are the snapshot cost.
+    const cloneCost = Math.max(freeConsumedByUpdate[0]!, freeConsumedByUpdate[1]!);
     check("clone_snapshot_uses_about_zero_free_space_at_creation",
       cloneCost < ledgerBytes * 0.25, { cloneCost, ledgerBytes, freeConsumedByUpdate });
     const u4Inspection = inspectSnapshotDatabase(primary, "u4");
@@ -687,10 +793,10 @@ async function main() {
     primary.service.failHealth = true;
     primary.service.migrateOnActivate = true;
     const failureSamples: Array<{ method: string | null; consumed: number }> = [];
-    const failureFreeBefore = freeBytes(primary.collector);
+    const failureExtentsBefore = physicalExtentsOf([primary.collector]);
     const failed = await rejection(() => primary.manager(measuring(new SqliteLedgerSnapshotAdapter(), failureSamples))
       .update({ operationId: "fails-after-prune", artifact: primary.artifact("1.2.0") }));
-    const failureConsumed = failureFreeBefore - freeBytes(primary.collector);
+    const failureConsumed = newlyAllocatedPhysicalBytes(failureExtentsBefore, physicalExtentsOf([primary.collector]));
     primary.service.failHealth = false;
     primary.service.migrateOnActivate = false;
     const rolledBack = primary.receipt("fails-after-prune");
@@ -702,7 +808,8 @@ async function main() {
     check("rollback_restores_the_exact_pre_update_ledger",
       ledgerDigest(primary.ledger) === beforeFailure && integrityOf(primary.ledger) === "ok");
     check("clone_snapshot_and_clone_restore_need_no_copy_space",
-      failureSamples[0]?.method === "clone" && failureConsumed < ledgerBytes * 0.25, { failureSamples, failureConsumed, ledgerBytes });
+      failureSamples[0]?.method === "clone" && failureSamples[0].consumed < ledgerBytes * 0.25 &&
+      failureConsumed < ledgerBytes * 0.25, { failureSamples, failureConsumed, ledgerBytes });
     check("rolled_back_update_runs_no_retention", rolledBack.retention === undefined && primary.snapshots().includes("fails-after-prune"));
     const next = await primary.manager().update({ operationId: "after-rollback", artifact: primary.artifact("1.2.1") });
     check("next_completed_update_prunes_the_rolled_back_snapshot",
@@ -1064,6 +1171,7 @@ syncBuiltinESMExports();
       passed: checks.filter((row) => row.passed).length,
       failed: checks.filter((row) => !row.passed).map((row) => row.name),
       measurements: {
+        measurementScope: "proof_files_physical_extents",
         ledgerBytes,
         freeBytesConsumedByCloneUpdates: freeConsumedByUpdate,
         freeBytesConsumedByMeasuredCloneSnapshot: probedSamples[0]!.consumed,
