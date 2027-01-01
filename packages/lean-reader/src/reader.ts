@@ -477,6 +477,14 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
   const projects = new Projects(home), visited = new Set<string>(), visitedFiles = new Set<string>();
   const accounts = new Accounts(home, options.env ?? process.env), launches = sdkLaunches(home, startHour);
   const resolved = new Map<string, string>();
+  const knownModels = new Map<string, Set<string>>();
+  const noteModel = (tool: Tool, session: string, model: string) => {
+    if (!session || session === 'unknown' || !model || model === 'unknown' || model === '<synthetic>') return;
+    const key = tool + ':' + session;
+    let set = knownModels.get(key);
+    if (!set) knownModels.set(key, set = new Set());
+    if (set.size < 2) set.add(model);
+  };
   if (!velocityOnly) { accounts.save(); refreshSdk(state, launches, accounts); }
   const evidence = evidenceSeen ? new Evidence(home, state, evidenceSeen, startHour, endHour, budgetTick) : null;
   const markAction = (ctx: Context, name: unknown, tool?: Tool) => {
@@ -547,6 +555,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
     budgetTick();
     if (ctx.model === '<synthetic>') return false;
     const sessionKey = ctx.session || 'unknown';
+    noteModel(tool, sessionKey, ctx.model);
     const tag = tool === 'claude_code' ? launches.get(sessionKey) : undefined;
     if (tool === 'claude_code' && (ctx.account === 'unknown' || (aggregate && tag))) ctx.account = accounts.resolve(tag?.seat ?? '');
     const hint = tag?.project ? { projectHint: tag.project, projectSource: 'launch_tag' as const, folderLabel: null } : projects.hint(ctx.cwd, tool, sessionKey);
@@ -838,19 +847,24 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
             ctx.cwd = string(p.cwd, 4096) || ctx.cwd;
             if (p.creator_account_id) ctx.account = accountKey(p.creator_account_id);
             ctx.model = string(p.base_instructions?.provenance?.model) || ctx.model;
+            noteModel(root.tool, ctx.session, ctx.model);
             if (p.originator !== undefined) ctx.entrypoint = lower(p.originator);
           } else if (r.type === 'turn_context') {
             ctx.model = string(p.model) || ctx.model; ctx.cwd = string(p.cwd, 4096) || ctx.cwd;
+            noteModel(root.tool, ctx.session, ctx.model);
             if (p.effort !== undefined) ctx.effort = lower(p.effort);
           } else if (r.type === 'event_msg' && p.type === 'thread_settings_applied') {
             const settings = p.thread_settings ?? {};
             ctx.tier = codexTier(settings.service_tier);
             if (settings.reasoning_effort !== undefined) ctx.effort = lower(settings.reasoning_effort);
             if (settings.model) ctx.model = string(settings.model) || ctx.model;
+            noteModel(root.tool, ctx.session, ctx.model);
           } else if (r.type === 'event_msg' && p.type === 'task_complete') {
             if (Number.isFinite(eventTime)) addVelocity(root.tool, ctx, eventTime, counts(), { tier: ctx.tier, effort: ctx.effort, turnMs: integer(p.duration_ms), ttftMs: typeof p.time_to_first_token_ms === 'number' ? p.time_to_first_token_ms : undefined }, undefined, wasReplayed(eventTime, recordEnd));
           }
           if (r.type === 'token_usage_record' || p.type === 'token_usage_record') {
+            const recordModel = string(p.model) || string(r.model);
+            if (recordModel) { ctx.model = recordModel; noteModel(root.tool, ctx.session, ctx.model); }
             if (!ctx.records) {
               ctx.records = true;
               if (!velocityOnly) for (const [key, previous] of Object.entries(tracked!.fallback)) {
@@ -974,6 +988,49 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
     const target = state.velocity[next] ??= { ...row, ...velocityCounts(), accountKey: account };
     for (const field of velocityFields) { target[field] += row[field]; row[field] = 0; }
     for (let i = 0; i < row.hist.length; i++) { target.hist[i] += row.hist[i]; row.hist[i] = 0; }
+    state.velocityPending[next] = state.velocityPending[key] = true;
+  }
+  // Reconcile open model='unknown' rows strictly when the same (tool, sessionKey)
+  // has exactly one provable known model across the open state and current pass.
+  // Sessions with 0 or >=2 distinct models stay 'unknown' (eco-6hoxj.165.158).
+  for (const row of Object.values(state.hours)) if (row.requests) noteModel(row.tool, row.sessionKey, row.model);
+  for (const row of Object.values(state.velocity)) if (row.replies || row.turns) noteModel(row.tool, row.sessionKey, row.model);
+  const uniqueSessionModel = (tool: Tool, sessionKey: string): string | null => {
+    if (!sessionKey || sessionKey === 'unknown') return null;
+    const set = knownModels.get(tool + ':' + sessionKey);
+    return set && set.size === 1 ? set.values().next().value! : null;
+  };
+  if (!velocityOnly) for (const [key, row] of Object.entries(state.hours)) if (row.model === 'unknown' && row.requests) {
+    const model = uniqueSessionModel(row.tool, row.sessionKey);
+    if (!model) continue;
+    const next = digest(JSON.stringify([row.tool, row.accountKey, model, row.sessionKey, Math.floor(Date.parse(row.hour) / HOUR)]));
+    const target = state.hours[next] ??= { ...row, ...counts(), model };
+    for (const field of fields) { target[field] += row[field]; row[field] = 0; }
+    for (const tracked of Object.values(state.files)) {
+      const fb = tracked.fallback[key];
+      if (!fb) continue;
+      const dest = tracked.fallback[next] ??= counts();
+      for (const field of fields) dest[field] += fb[field];
+      delete tracked.fallback[key];
+    }
+    state.pending[next] = state.pending[key] = true;
+  }
+  for (const [key, row] of Object.entries(state.velocity)) if (row.model === 'unknown' && (row.replies || row.turns)) {
+    const model = uniqueSessionModel(row.tool, row.sessionKey);
+    if (!model) continue;
+    const effort = row.tool === 'antigravity' && row.effort === 'unknown' ? agEffort(model) : row.effort;
+    const next = digest(JSON.stringify([row.tool, row.accountKey, model, row.sessionKey, Math.floor(Date.parse(row.hour) / HOUR), row.tier, effort]));
+    const target = state.velocity[next] ??= { ...row, ...velocityCounts(), model, effort };
+    for (const field of velocityFields) { target[field] += row[field]; row[field] = 0; }
+    for (let i = 0; i < row.hist.length; i++) { target.hist[i] += row.hist[i]; row.hist[i] = 0; }
+    if (!velocityOnly) for (const tracked of Object.values(state.files)) {
+      const fb = tracked.velocityFallback?.[key];
+      if (!fb) continue;
+      const dest = tracked.velocityFallback![next] ??= { ...fb, ...velocityCounts(), model, effort };
+      for (const field of velocityFields) dest[field] += fb[field];
+      for (let i = 0; i < fb.hist.length; i++) dest.hist[i] += fb.hist[i];
+      delete tracked.velocityFallback![key];
+    }
     state.velocityPending[next] = state.velocityPending[key] = true;
   }
   for (const [key, row] of Object.entries(state.hours)) {
