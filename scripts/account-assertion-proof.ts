@@ -248,15 +248,21 @@ process.env.CODEX_HOME = codexHome;
 let jwksAvailable = false;
 let jwksRequests = 0;
 const jwksServer = http.createServer((request, response) => {
-  jwksRequests += 1;
-  assert.equal(request.method, "GET");
+  request.on("error", () => undefined);
   request.resume();
+  if (request.method !== "GET" || (request.url !== "/openid" && request.url !== "/jwks")) {
+    if (!response.destroyed) {
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end("{}");
+    }
+    return;
+  }
+  jwksRequests += 1;
   if (!jwksAvailable) {
     response.writeHead(503, { "content-type": "application/json" });
     response.end(JSON.stringify({ ok: false }));
     return;
   }
-  assert.ok(request.url === "/openid" || request.url === "/jwks");
   response.writeHead(200, { "content-type": "application/json" });
   response.end(JSON.stringify(request.url === "/openid" ? {
     issuer: "https://auth.openai.com",
@@ -270,6 +276,8 @@ await new Promise<void>((resolve, reject) => {
 });
 const jwksAddress = jwksServer.address();
 assert.ok(jwksAddress && typeof jwksAddress === "object");
+assert.equal((await originalFetch(`http://127.0.0.1:${jwksAddress.port}/`)).status, 404);
+assert.equal(jwksRequests, 0);
 globalThis.fetch = (async (input, init) => {
   const requested = String(input);
   assert.ok(requested === CODEX_AUTH_OPENID_CONFIGURATION_URL ||

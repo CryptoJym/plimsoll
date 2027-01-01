@@ -38,6 +38,19 @@ async function main() {
       assert.equal((buffer.database.prepare("select count(*) as n from raw_retention_receipts")
         .get() as { n: number }).n, 0);
       server = http.createServer(async (request, response) => {
+        if (
+          request.method !== "POST" ||
+          request.url !== "/ingest" ||
+          request.headers["x-plimsoll-install-key"] !== "proof-install"
+        ) {
+          request.on("error", () => undefined);
+          request.resume();
+          if (!response.destroyed) {
+            response.writeHead(404, { "content-type": "application/json" });
+            response.end("{}");
+          }
+          return;
+        }
         try {
           let body = "";
           for await (const chunk of request) body += String(chunk);
@@ -58,6 +71,8 @@ async function main() {
       });
       const address = server.address();
       assert.ok(address && typeof address !== "string");
+      assert.equal((await fetch(`http://127.0.0.1:${address.port}/`)).status, 404);
+      assert.deepEqual(received, []);
       const config = collectorConfigSchema.parse({ tenantId: workspaceId, deviceId,
         installKey: "proof-install", retentionDays: 30,
         uploadUrl: `http://127.0.0.1:${address.port}/ingest`,

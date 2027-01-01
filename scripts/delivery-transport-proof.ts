@@ -37,10 +37,16 @@ async function main() {
   }
   await check("redirect_no_key_or_body", async()=>{
     let received=0;
-    const target=http.createServer((req,res)=>{received++;req.resume();res.end('{}');});const targetUrl=await listen(target);
+    const target=http.createServer((req,res)=>{
+      req.on("error",()=>undefined);req.resume();
+      if(req.method!=="POST"||req.headers["x-plimsoll-install-key"]!==installKey){res.writeHead(404,{"content-type":"application/json"});res.end("{}");return;}
+      received++;res.end('{}');
+    });const targetUrl=await listen(target);
     const origin=http.createServer((req,res)=>{req.resume();res.writeHead(307,{location:targetUrl});res.end();});
     try {
       const url=await listen(origin);
+      assert.equal((await fetch(targetUrl)).status,404);
+      assert.equal(received,0);
       await assert.rejects(postHistoryBatch({...options,url,fetchImpl:fetch,sleep:async()=>{},maxAttempts:1,log:()=>{}}),/redirect_rejected/);
       await assert.rejects(postDelivery({...options,url}),/redirect_rejected/);
       assert.equal(received,0);

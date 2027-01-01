@@ -1959,6 +1959,14 @@ async function main() {
   );
 
   // 7. Upload watermark drains oldest-first against a stub ingest endpoint.
+  const rejectUnrelatedRequest = (request: http.IncomingMessage, response: http.ServerResponse) => {
+    request.on("error", () => undefined);
+    request.resume();
+    if (!response.destroyed) {
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end("{}");
+    }
+  };
   const received: number[] = [];
   const uploadBodies: string[] = [];
   const stub = http.createServer((request, response) => {
@@ -1967,12 +1975,7 @@ async function main() {
       request.url !== "/ingest" ||
       !request.headers["x-plimsoll-install-key"]
     ) {
-      request.on("error", () => undefined);
-      request.resume();
-      if (!response.destroyed) {
-        response.writeHead(404, { "content-type": "application/json" });
-        response.end("{}");
-      }
+      rejectUnrelatedRequest(request, response);
       return;
     }
     let body = "";
@@ -2183,11 +2186,24 @@ async function main() {
     const handshakeHeaders: Array<NodeJS.Dict<string | string[]>> = [];
     const handshakeBodies: string[] = [];
     const joinServer = http.createServer((request, response) => {
+      const isJoin = request.method === "POST" && Boolean(request.url?.startsWith("/api/work-intelligence/join"));
+      const isIngest =
+        request.method === "POST" &&
+        request.url === "/api/work-intelligence/ingest" &&
+        request.headers["x-plimsoll-install-key"] === JOIN_INSTALL_KEY;
+      if (!isJoin && !isIngest) {
+        rejectUnrelatedRequest(request, response);
+        return;
+      }
       let body = "";
       request.on("data", (chunk) => (body += chunk));
       request.on("end", () => {
+        if (!request.complete || !body) {
+          rejectUnrelatedRequest(request, response);
+          return;
+        }
         joinRequests.push({ url: request.url ?? "", body });
-        if (request.url?.startsWith("/api/work-intelligence/join")) {
+        if (isJoin) {
           const token = (JSON.parse(body) as { token?: string }).token ?? "";
           if (token.endsWith("expired-fixture")) {
             response.writeHead(410, { "content-type": "application/json" });
@@ -2214,6 +2230,9 @@ async function main() {
     });
     await new Promise<void>((resolve) => joinServer.listen(0, "127.0.0.1", () => resolve()));
     joinPort = (joinServer.address() as AddressInfo).port;
+    if ((await fetch(`http://127.0.0.1:${joinPort}/`)).status !== 404 || joinRequests.length !== 0) {
+      throw new Error("joinServer failed to ignore unrelated localhost GET / probe");
+    }
 
     const joined = await performJoin({ target: `http://127.0.0.1:${joinPort}#pljt_proofproofproofproofproofproofpr` });
     const writtenConfig = JSON.parse(fs.readFileSync(collectorConfigPath(), "utf8")) as Record<string, unknown>;
@@ -2587,9 +2606,21 @@ async function main() {
     let historyForbiddenHits = 0;
     const historyBodies: string[] = [];
     const historyServer = http.createServer((request, response) => {
+      if (
+        request.method !== "POST" ||
+        request.url !== "/api/work-intelligence/ingest" ||
+        request.headers["x-plimsoll-install-key"] !== HISTORY_INSTALL_KEY
+      ) {
+        rejectUnrelatedRequest(request, response);
+        return;
+      }
       let body = "";
       request.on("data", (chunk) => (body += chunk));
       request.on("end", () => {
+        if (!request.complete || !body) {
+          rejectUnrelatedRequest(request, response);
+          return;
+        }
         historyRequests += 1;
         historyBodies.push(body);
         const timestamp = String(request.headers["x-plimsoll-upload-timestamp"] ?? "");
@@ -2621,6 +2652,9 @@ async function main() {
     });
     await new Promise<void>((resolve) => historyServer.listen(0, "127.0.0.1", () => resolve()));
     const historyPort = (historyServer.address() as AddressInfo).port;
+    if ((await fetch(`http://127.0.0.1:${historyPort}/`)).status !== 404 || historyRequests !== 0) {
+      throw new Error("historyServer failed to ignore unrelated localhost GET / probe");
+    }
     const historyConfig = collectorConfigSchema.parse({
       uploadUrl: `http://127.0.0.1:${historyPort}/api/work-intelligence/ingest`,
       installKey: HISTORY_INSTALL_KEY,
@@ -2937,9 +2971,21 @@ async function main() {
     }
     let repairSignatureFailures = 0;
     const repairServer = http.createServer((request, response) => {
+      if (
+        request.method !== "POST" ||
+        request.url !== "/api/work-intelligence/ingest" ||
+        request.headers["x-plimsoll-install-key"] !== HISTORY_INSTALL_KEY
+      ) {
+        rejectUnrelatedRequest(request, response);
+        return;
+      }
       let body = "";
       request.on("data", (chunk) => (body += chunk));
       request.on("end", () => {
+        if (!request.complete || !body) {
+          rejectUnrelatedRequest(request, response);
+          return;
+        }
         const timestamp = String(request.headers["x-plimsoll-upload-timestamp"] ?? "");
         const signature = String(request.headers["x-plimsoll-upload-signature"] ?? "");
         const expected = `sha256=${crypto.createHmac("sha256", HISTORY_SECRET).update(`${timestamp}.${body}`).digest("hex")}`;
@@ -2967,6 +3013,9 @@ async function main() {
     });
     await new Promise<void>((resolve) => repairServer.listen(0, "127.0.0.1", () => resolve()));
     const repairPort = (repairServer.address() as AddressInfo).port;
+    if ((await fetch(`http://127.0.0.1:${repairPort}/`)).status !== 404 || repairSignatureFailures !== 0) {
+      throw new Error("repairServer failed to ignore unrelated localhost GET / probe");
+    }
     const repairConfig = collectorConfigSchema.parse({
       ...historyConfig,
       uploadUrl: `http://127.0.0.1:${repairPort}/api/work-intelligence/ingest`,
@@ -3450,9 +3499,21 @@ async function main() {
     let sessionSignatureFailures = 0;
     let sessionMaxBatch = 0;
     const sessionServer = http.createServer((request, response) => {
+      if (
+        request.method !== "POST" ||
+        request.url !== "/api/work-intelligence/ingest" ||
+        request.headers["x-plimsoll-install-key"] !== SESSION_INSTALL_KEY
+      ) {
+        rejectUnrelatedRequest(request, response);
+        return;
+      }
       let body = "";
       request.on("data", (chunk) => (body += chunk));
       request.on("end", () => {
+        if (!request.complete || !body) {
+          rejectUnrelatedRequest(request, response);
+          return;
+        }
         sessionBodies.push(body);
         const timestamp = String(request.headers["x-plimsoll-upload-timestamp"] ?? "");
         const signature = String(request.headers["x-plimsoll-upload-signature"] ?? "");
@@ -3497,6 +3558,9 @@ async function main() {
     });
     await new Promise<void>((resolve) => sessionServer.listen(0, "127.0.0.1", () => resolve()));
     const sessionPort = (sessionServer.address() as AddressInfo).port;
+    if ((await fetch(`http://127.0.0.1:${sessionPort}/`)).status !== 404 || sessionBodies.length !== 0) {
+      throw new Error("sessionServer failed to ignore unrelated localhost GET / probe");
+    }
     const sessionConfig = collectorConfigSchema.parse({
       uploadUrl: `http://127.0.0.1:${sessionPort}/api/work-intelligence/ingest`,
       installKey: SESSION_INSTALL_KEY,

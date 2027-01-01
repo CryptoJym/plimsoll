@@ -43,6 +43,15 @@ function successAck(body: string) {
   return { ok: true, accepted: expected.itemIds.length, ack: deliveryAcknowledgement(expected, expected.itemIds) };
 }
 
+function rejectUnrelatedRequest(request: http.IncomingMessage, response: http.ServerResponse): void {
+  request.on("error", () => undefined);
+  request.resume();
+  if (!response.destroyed) {
+    response.writeHead(404, { "content-type": "application/json" });
+    response.end("{}");
+  }
+}
+
 type Check = { name: string; detail: Record<string, unknown> };
 type RequestRecord = { init?: RequestInit; url: string; body: Record<string, unknown> };
 
@@ -882,7 +891,14 @@ try {
   const dryRunConfigHash = hashFile(dryRunConfigPath);
   const dryRunLedgerHash = hashFile(dryRunLedgerPath);
   let dryRunRequests = 0;
-  const dryRunServer = http.createServer((_request, response) => {
+  const dryRunServer = http.createServer((request, response) => {
+    if (
+      request.method !== "POST" ||
+      (request.url !== CLOUD_JOIN_PATH && request.url !== "/api/work-intelligence/ingest")
+    ) {
+      rejectUnrelatedRequest(request, response);
+      return;
+    }
     dryRunRequests += 1;
     response.writeHead(500).end();
   });
@@ -890,6 +906,8 @@ try {
   try {
     const address = dryRunServer.address();
     assert.ok(address && typeof address !== "string");
+    assert.equal((await fetch(`http://127.0.0.1:${address.port}/`)).status, 404);
+    assert.equal(dryRunRequests, 0);
     const dryRun = await runChild(
       [
         "--import",
@@ -988,11 +1006,24 @@ try {
   let heldProbeId = "";
   let resumedProbeId = "";
   const heldServer = http.createServer((request, response) => {
+    const isJoin = request.method === "POST" && request.url === CLOUD_JOIN_PATH;
+    const isIngest =
+      request.method === "POST" &&
+      request.url === "/api/work-intelligence/ingest" &&
+      request.headers["x-plimsoll-install-key"] === INSTALL_B;
+    if (!isJoin && !isIngest) {
+      rejectUnrelatedRequest(request, response);
+      return;
+    }
     let body = "";
     request.setEncoding("utf8");
     request.on("data", (chunk) => (body += chunk));
     request.on("end", () => {
-      if (request.url?.endsWith("/join")) {
+      if (!request.complete || !body) {
+        rejectUnrelatedRequest(request, response);
+        return;
+      }
+      if (isJoin) {
         const address = heldServer.address();
         assert.ok(address && typeof address !== "string");
         response.writeHead(201, { "content-type": "application/json" });
@@ -1021,6 +1052,8 @@ try {
   try {
     const address = heldServer.address();
     assert.ok(address && typeof address !== "string");
+    assert.equal((await fetch(`http://127.0.0.1:${address.port}/`)).status, 404);
+    assert.equal(heldHandshake, false);
     const child = spawn(
       process.execPath,
       [
@@ -1117,14 +1150,27 @@ try {
   const cliSecret = "cli-stdin-signing-secret-0123456789";
   const cliInstallKey = "pli_cli_stdin_install_secret";
   const cliServer = http.createServer((request, response) => {
+    const isJoin = request.method === "POST" && request.url === CLOUD_JOIN_PATH;
+    const isIngest =
+      request.method === "POST" &&
+      request.url === "/api/work-intelligence/ingest" &&
+      request.headers["x-plimsoll-install-key"] === cliInstallKey;
+    if (!isJoin && !isIngest) {
+      rejectUnrelatedRequest(request, response);
+      return;
+    }
     let body = "";
     request.setEncoding("utf8");
     request.on("data", (chunk) => (body += chunk));
     request.on("end", () => {
+      if (!request.complete || !body) {
+        rejectUnrelatedRequest(request, response);
+        return;
+      }
       assert.equal(fs.existsSync(path.join(cliHome, "collector.config.json")), false);
       const parsed = JSON.parse(body) as Record<string, unknown>;
       cliRequests.push(parsed);
-      if (request.url?.endsWith("/join")) {
+      if (isJoin) {
         const address = cliServer.address();
         assert.ok(address && typeof address !== "string");
         response.writeHead(201, { "content-type": "application/json" });
@@ -1145,6 +1191,9 @@ try {
   try {
     const address = cliServer.address();
     assert.ok(address && typeof address !== "string");
+    assert.equal((await fetch(`http://127.0.0.1:${address.port}/`)).status, 404);
+    const probeRequests = cliRequests.length;
+    assert.equal(probeRequests, 0);
     const child = await runChild(
       [
         "--import",

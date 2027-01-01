@@ -138,6 +138,11 @@ async function main() {
     let {buffer,file}=open();let now=t0,calls=0;append(buffer);
     const adapter=acknowledgingFetch(async()=>{calls++;return calls===1?json(503,"900"):json(200);});
     const upstream=http.createServer((request,response)=>{
+      if(request.method!=="POST"||request.url!=="/ingest"||request.headers["x-plimsoll-install-key"]!==config.installKey){
+        request.on("error",()=>undefined);request.resume();
+        if(!response.destroyed){response.writeHead(404,{"content-type":"application/json"});response.end("{}");}
+        return;
+      }
       const chunks:Buffer[]=[];
       request.on("data",chunk=>chunks.push(Buffer.from(chunk)));
       request.on("end",()=>{void (async()=>{
@@ -148,6 +153,7 @@ async function main() {
     try{
       await new Promise<void>(resolve=>upstream.listen(0,"127.0.0.1",resolve));
       const address=upstream.address() as AddressInfo;
+      assert.equal((await fetch(`http://127.0.0.1:${address.port}/`)).status,404);assert.equal(calls,0);
       const socketConfig={...config,uploadUrl:`http://127.0.0.1:${address.port}/ingest`};
       const opts={limit:1,now:()=>new Date(now),includeLegacyRemainingUnuploaded:false};
       await assert.rejects(uploadBufferedEvents(socketConfig,buffer,opts),error=>{

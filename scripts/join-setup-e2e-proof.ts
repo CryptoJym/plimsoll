@@ -166,11 +166,32 @@ async function cloud(mode: "ack" | "no_ack" | "refuse" | "timeout_once") {
   const joins: string[] = [];
   const uniqueEvents = new Set<string>();
   const server = http.createServer((request, response) => {
+    const isJoin = request.method === "POST" && Boolean(request.url?.endsWith("/join"));
+    const isIngest =
+      request.method === "POST" &&
+      Boolean(request.url?.endsWith("/ingest")) &&
+      request.headers["x-plimsoll-install-key"] === installKey;
+    // This fixture cloud predates install-contact and ignores unrelated
+    // localhost probes (e.g. GET /), returning 404 before reading or parsing.
+    if (!isJoin && !isIngest) {
+      request.on("error", () => undefined);
+      request.resume();
+      if (!response.destroyed) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, error: "not_found", route: request.url ?? null }));
+      }
+      return;
+    }
     let body = "";
     request.setEncoding("utf8");
     request.on("data", (chunk: string) => { body += chunk; });
     request.on("end", () => {
-      if (request.url?.endsWith("/join")) {
+      if (!request.complete || !body) {
+        response.writeHead(404, { "content-type": "application/json" });
+        response.end(JSON.stringify({ ok: false, route: request.url ?? null }));
+        return;
+      }
+      if (isJoin) {
         joins.push(body);
         if (mode === "refuse") {
           response.writeHead(401, { "content-type": "application/json" });
@@ -182,18 +203,6 @@ async function cloud(mode: "ack" | "no_ack" | "refuse" | "timeout_once") {
         response.writeHead(201, { "content-type": "application/json" });
         response.end(JSON.stringify({ ok: true, tenantId, workspaceName: "Utlyze | AI Native", installKey,
           uploadUrl: `http://127.0.0.1:${address.port}/api/work-intelligence/ingest` }));
-        return;
-      }
-      // This fixture cloud predates install-contact, so keep the compatibility
-      // branch explicit instead of trying to parse a heartbeat as an event batch.
-      if (request.url?.endsWith("/install-contact")) {
-        response.writeHead(404, { "content-type": "application/json" });
-        response.end(JSON.stringify({ ok: false, error: "not_found" }));
-        return;
-      }
-      if (!body) {
-        response.writeHead(404, { "content-type": "application/json" });
-        response.end(JSON.stringify({ ok: false, route: request.url ?? null }));
         return;
       }
       uploads.push(body);

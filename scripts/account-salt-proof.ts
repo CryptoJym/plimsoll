@@ -707,8 +707,16 @@ async function main() {
     let cliCalls = 0;
     const cliDeviceIds: unknown[] = [];
     const server = http.createServer((request, result) => {
+      if (request.method !== "POST" || request.headers["x-plimsoll-install-key"] !== INSTALL_KEY) {
+        request.on("error", () => undefined);
+        request.resume();
+        if (!result.destroyed) {
+          result.writeHead(404, { "content-type": "application/json" });
+          result.end("{}");
+        }
+        return;
+      }
       cliCalls += 1;
-      assert.equal(request.headers["x-plimsoll-install-key"], INSTALL_KEY);
       const chunks: Buffer[] = [];
       request.on("data", chunk => { chunks.push(Buffer.from(chunk)); });
       request.on("end", () => {
@@ -736,6 +744,8 @@ async function main() {
     try {
       const address = server.address();
       assert.ok(address && typeof address === "object");
+      assert.equal((await fetch(`http://127.0.0.1:${address.port}/`)).status, 404);
+      assert.equal(cliCalls, 0);
       const runSyncCommand = async (endpointPath: string, includeCloudDeviceId = true) => {
         const config = collectorConfigSchema.parse({
           managed: true,
