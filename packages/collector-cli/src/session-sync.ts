@@ -924,17 +924,21 @@ export async function advanceLegacySessionSummaryRebuild(
   config: CollectorConfig,
   db: Database.Database,
   options: Pick<SessionSyncOptions, "fetchImpl" | "sleep" | "summaryMaxRows" | "summaryMaxMs"> &
-    { maxSessionIds?: number } = {},
+    { maxSessionIds?: number; writeRetry?: SyncStorageRetryController } = {},
 ): Promise<{ state: LegacySessionSummaryRebuildState | null; result: SessionSyncResult | null; ids: string[] }> {
-  const state = beginLegacySessionSummaryRebuild(db);
+  const writeRetry = options.writeRetry ?? new SyncStorageRetryController({
+    budgetMs: 1_000,
+    ...(options.sleep === undefined ? {} : { sleep: options.sleep }),
+  });
+  const state = await writeRetry.run(() => beginLegacySessionSummaryRebuild(db));
   if (!state || state.phase === "done") return { state, result: null, ids: [] };
-  ensureSessionSummarySchema(db);
+  await writeRetry.run(() => ensureSessionSummarySchema(db));
   // A summary can be complete when an append makes its upload fence stale.
   // Keep every unsent legacy id here, independent of the summary's local
   // complete flag, until an accepted pass settles it.
-  db.exec(`create table if not exists session_sync_legacy_rebuild_pending (
+  await writeRetry.run(() => db.exec(`create table if not exists session_sync_legacy_rebuild_pending (
     session_id text primary key
-  )`);
+  )`));
   const maxSessionIds = Math.max(1, Math.min(Math.trunc(options.maxSessionIds ?? 32), 32));
   let ids: string[];
   if (state.phase === "scan") {
@@ -943,10 +947,13 @@ export async function advanceLegacySessionSummaryRebuild(
       afterId: state.cursor, maxIds: maxSessionIds,
     });
     if (ids.length === 0) {
-      state.phase = "pending";
-      state.pendingCursor = null;
-      saveLegacyRebuildState(db, state);
-      return { state, result: null, ids };
+      const nextState: LegacySessionSummaryRebuildState = {
+        ...state,
+        phase: "pending",
+        pendingCursor: null,
+      };
+      await writeRetry.run(() => saveLegacyRebuildState(db, nextState));
+      return { state: nextState, result: null, ids };
     }
   } else {
     const pending = (after: string | null) => db.prepare(`select session_id as sessionId
@@ -956,9 +963,9 @@ export async function advanceLegacySessionSummaryRebuild(
     if (rows.length === 0) rows = pending(null);
     ids = rows.map((row) => row.sessionId);
     if (ids.length === 0) {
-      state.phase = "done";
-      saveLegacyRebuildState(db, state);
-      return { state, result: null, ids };
+      const nextState: LegacySessionSummaryRebuildState = { ...state, phase: "done" };
+      await writeRetry.run(() => saveLegacyRebuildState(db, nextState));
+      return { state: nextState, result: null, ids };
     }
   }
   const result = await runSessionSync(config, {
@@ -972,7 +979,15 @@ export async function advanceLegacySessionSummaryRebuild(
   if (!result.ok) return { state, result, ids };
   // Cursor and pending queue commit together. A crash before this transaction
   // replays the same idempotent batch; afterward every unfinished id is durable.
-  db.transaction(() => {
+  const nextState: LegacySessionSummaryRebuildState = {
+    ...state,
+    ...(state.phase === "scan"
+      ? { cursor: ids[ids.length - 1]!, scanned: state.scanned + ids.length }
+      : { pendingCursor: ids[ids.length - 1]! }),
+    passes: state.passes + 1,
+    rowsRead: state.rowsRead + result.summaryStats.rowsRead,
+  };
+  await writeRetry.run(() => db.transaction(() => {
     const unfinished = new Set(result.pendingSummarySessionIds);
     const addPending = db.prepare("insert or ignore into session_sync_legacy_rebuild_pending (session_id) values (?)");
     const removePending = db.prepare("delete from session_sync_legacy_rebuild_pending where session_id = ?");
@@ -980,17 +995,9 @@ export async function advanceLegacySessionSummaryRebuild(
       if (unfinished.has(id)) addPending.run(id);
       else removePending.run(id);
     }
-    if (state.phase === "scan") {
-      state.cursor = ids[ids.length - 1]!;
-      state.scanned += ids.length;
-    } else {
-      state.pendingCursor = ids[ids.length - 1]!;
-    }
-    state.passes += 1;
-    state.rowsRead += result.summaryStats.rowsRead;
-    saveLegacyRebuildState(db, state);
-  }).immediate();
-  return { state, result, ids };
+    saveLegacyRebuildState(db, nextState);
+  }).immediate());
+  return { state: nextState, result, ids };
 }
 
 export function commitDaemonSessionSyncSuccess(

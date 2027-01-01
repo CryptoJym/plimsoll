@@ -13,6 +13,7 @@ import {
   beginLegacySessionSummaryRebuild, advanceLegacySessionSummaryRebuild,
   buildSessionSyncRow, collectSessionSnapshots, runSessionSync,
 } from "../packages/collector-cli/src/session-sync";
+import { SyncStorageRetryController } from "../packages/collector-cli/src/sqlite-contention";
 import { acceptedFixtureDelivery } from "./lib/delivery-fixture";
 
 const home = process.env.HOME!;
@@ -130,7 +131,65 @@ async function main() {
     buffer = new LocalEventBuffer(ledger, { workspaceId: tenantId, databaseBusyTimeoutMs: 0 });
     const resumed = beginLegacySessionSummaryRebuild(buffer.database);
     assert.equal(resumed?.cursor, ids[1]);
+    // Prove real SQLITE_BUSY contention on both rebuild entry and final durable
+    // cursor commit retries cleanly without throwing or double-counting progress.
+    const contender = new Database(ledger, { timeout: 0 });
+    let contenderHeld = false;
+    const lockContender = () => {
+      if (!contenderHeld) {
+        contender.exec("begin immediate");
+        contenderHeld = true;
+      }
+    };
+    const releaseContender = () => {
+      if (contenderHeld) {
+        contender.exec("rollback");
+        contenderHeld = false;
+      }
+    };
     let last = first;
+    let commitBusyInjected = false;
+    let postFetchTxCalls = 0;
+    let postFetchArmed = false;
+    const originalTransaction = buffer.database.transaction.bind(buffer.database);
+    try {
+      const contendedRetry = new SyncStorageRetryController({
+        budgetMs: 1_000,
+        sleep: async () => { releaseContender(); },
+      });
+      buffer.database.transaction = ((action: (...args: unknown[]) => unknown) => {
+        const tx = originalTransaction(action);
+        // Post-fetch transaction #1 is runSessionSync's clearLease; #2 is
+        // advanceLegacySessionSummaryRebuild's durable cursor commit.
+        if (postFetchArmed) {
+          postFetchTxCalls += 1;
+          if (postFetchTxCalls === 2 && !commitBusyInjected) {
+            commitBusyInjected = true;
+            lockContender();
+          }
+        }
+        return tx;
+      }) as typeof buffer.database.transaction;
+      const contendedFetch = (async (request: RequestInfo | URL, init?: RequestInit) => {
+        const response = await fetchImpl(request, init);
+        postFetchArmed = true;
+        return response;
+      }) as typeof fetch;
+      lockContender();
+      last = await advanceLegacySessionSummaryRebuild(config, buffer.database, {
+        maxSessionIds: 2, fetchImpl: contendedFetch, writeRetry: contendedRetry,
+      });
+      assert.equal(commitBusyInjected, true, "commit SQLITE_BUSY contention must execute");
+      assert.equal(contendedRetry.receipt().retries, 2,
+        `expected 2 retries (entry + commit contention), got ${contendedRetry.receipt().retries}`);
+      assert.equal(last.state?.scanned, 4, "contended retry must not double-count scanned");
+      assert.equal(last.state?.passes, 2, "contended retry must not double-count passes");
+      assert.equal(last.state?.cursor, ids[3]);
+    } finally {
+      buffer.database.transaction = originalTransaction;
+      releaseContender();
+      contender.close();
+    }
     for (let pass = 0; pass < 70 && last.state?.phase !== "done"; pass++) {
       last = await advanceLegacySessionSummaryRebuild(config, buffer.database, {
         maxSessionIds: 2, fetchImpl,

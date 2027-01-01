@@ -4099,7 +4099,9 @@ async function main() {
               Date.now() < Date.parse(sessionSyncState.clockSkewRetryAt)) return;
           if (legacySummaryRebuild && legacySummaryRebuild.phase !== "done") {
             try {
-              const step = await advanceLegacySessionSummaryRebuild(config, buffer.database);
+              const step = await advanceLegacySessionSummaryRebuild(config, buffer.database, {
+                writeRetry: storageRetry,
+              });
               legacySummaryRebuild = step.state;
               if (step.result?.settlements.length) {
                 for (const settlement of step.result.settlements) {
