@@ -8,7 +8,7 @@ import { SdkIds } from './sdk-index.js';
 import { narrowPacked } from './seen.js';
 import { stateBytes } from './state-json.js';
 import { claudeUsage } from './claude-usage.js';
-import { HOUR, MAX_STATE, string, type State, type SourceFile, type SdkCursor, type SdkSession } from './types.js';
+import { HOUR, MAX_STATE, sameDevice, string, type State, type SourceFile, type SdkCursor, type SdkSession } from './types.js';
 
 // Reading is the only charge, so a pass on a loaded hub still reads for a minute.
 // Files bound the cursors a pass adds; pending rows (a transcript can hold many
@@ -99,8 +99,8 @@ export class SdkCapture {
       try { stat = fs.statSync(file); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue; throw new Error('source_unreadable'); }
       if (stat.mtimeMs < since) continue;
       const cursor = this.state.sdkFiles?.[file];
-      const offset = !this.backfill && cursor && cursor[0] === stat.dev && cursor[1] === stat.ino && (stat.size > cursor[2] || (stat.size === cursor[2] && stat.mtimeMs === cursor[4])) ? cursor[3] : 0;
-      if (offset === stat.size) continue;
+      const offset = !this.backfill && cursor && sameDevice(cursor[0], stat.dev) && cursor[1] === stat.ino && (stat.size > cursor[2] || (stat.size === cursor[2] && stat.mtimeMs === cursor[4])) ? cursor[3] : 0;
+      if (offset === stat.size) { if (cursor && cursor[0] !== stat.dev) cursor[0] = stat.dev; continue; }
       if (this.full()) { complete = false; break; }
       if (stat.size - offset <= SLICE && stat.size - offset > BYTES - this.bytes) { complete = false; break; }
       const local = new Set<string>(), groups: Record<string, string[]> = {}, delta = { sdk: {} } as State, started = performance.now();

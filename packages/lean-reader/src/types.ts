@@ -91,3 +91,16 @@ export const fields = ['requests', 'freshInput', 'cacheRead', 'cacheWrite', 'out
 export const string = (x: unknown, max = 512): string => typeof x === 'string' ? x.slice(0, max) : '';
 export const integer = (x: unknown): number => typeof x === 'number' && Number.isFinite(x) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(x))) : 0;
 export const peakMemory = (): number => process.resourceUsage().maxRSS * 1024;
+// macOS APFS assigns st_dev dynamically on boot from BSD disk minor numbers
+// (major 1: ((dev >>> 24) & 0xff) === 1), so a reboot or volume attach order
+// change shifts st_dev across every tracked file on the same APFS volume while
+// 64-bit APFS inodes remain persistent. Tolerate same-major Darwin APFS device
+// shifts while keeping strict inode, size, and mtime invariants.
+export const sameDevice = (saved: number, current: number, platform: NodeJS.Platform = process.platform): boolean => {
+  if (saved === current) return true;
+  if (platform !== 'darwin') return false;
+  return Number.isInteger(saved) && Number.isInteger(current)
+    && saved > 0 && current > 0
+    && ((saved >>> 24) & 0xff) === 1
+    && ((current >>> 24) & 0xff) === 1;
+};

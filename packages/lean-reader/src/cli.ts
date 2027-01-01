@@ -11,7 +11,7 @@ import { writeState } from './state-json.js';
 export { scan, roots, emptyState, accountKey } from './reader.js';
 export { readState, saveState, acquireLock, runPass, launchAgent, exportLegacyState, localT3Usage } from './system.js';
 export { makeBatches, sendPending } from './transport.js';
-export { MAX_STATE } from './types.js';
+export { MAX_STATE, sameDevice } from './types.js';
 export { allowancePass, nativeAccounts, readOutbox } from './allowance.js';
 const print = (value: unknown, pretty = false) => process.stdout.write(JSON.stringify(value, null, pretty ? 2 : undefined) + '\n');
 function printResult(result: Awaited<ReturnType<typeof runPass>>) {

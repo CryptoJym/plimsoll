@@ -16,7 +16,7 @@ import { addSdk, sdkHours, sdkLaunches, refreshSdk } from './sdk.js';
 import { SdkCapture, activity } from './sdk-reader.js';
 import { claudeUsage } from './claude-usage.js';
 import { ReadLedger } from './ledger.js';
-import { actionCounts, counts, fields, HOUR, WINDOW, SETTLED, MAX_STATE, integer, string, peakMemory, type ActionKind, type Actions, type Config, type Context, type FileState, type Hour, type Options, type State, type Tool, type Counts, type Stats, type Source, type Velocity, type ReadSummary } from './types.js';
+import { actionCounts, counts, fields, HOUR, WINDOW, SETTLED, MAX_STATE, integer, string, peakMemory, sameDevice, type ActionKind, type Actions, type Config, type Context, type FileState, type Hour, type Options, type State, type Tool, type Counts, type Stats, type Source, type Velocity, type ReadSummary } from './types.js';
 
 const digest = (x: string) => crypto.createHash('sha256').update(x).digest('hex').slice(0, 24);
 // Exact port of shared/src/policy.ts providerAccountKey / hashProtectedValue.
@@ -629,12 +629,13 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
       // before; only its mtime moved back into the window. Skip it instead of
       // reading it again from byte 0. Replays and backfills reread on purpose.
       const settled = tracked || aggregate || compressed || velocityOnly || options.backfill ? undefined : state.settled?.[file];
-      if (settled && settled[0] === stat.dev && settled[1] === stat.ino && settled[2] === stat.size) { settled[3] = (cutoff + WINDOW) / HOUR; ledger.settle(root.tool); continue; }
+      if (settled && sameDevice(settled[0], stat.dev) && settled[1] === stat.ino && settled[2] === stat.size) { settled[0] = stat.dev; settled[3] = (cutoff + WINDOW) / HOUR; ledger.settle(root.tool); continue; }
       if (settled) delete state.settled![file];
-      const reset = !tracked || tracked.dev !== stat.dev || tracked.ino !== stat.ino ||
+      const reset = !tracked || !sameDevice(tracked.dev, stat.dev) || tracked.ino !== stat.ino ||
         (compressed ? stat.size !== tracked.size || stat.mtimeMs !== tracked.mtime : stat.size < tracked.size || stat.size < tracked.offset);
       const replay = replayProgress[file];
-      if (replay && (replay.dev !== stat.dev || replay.ino !== stat.ino || (tracked && reset))) delete replayProgress[file];
+      if (replay && (!sameDevice(replay.dev, stat.dev) || replay.ino !== stat.ino || (tracked && reset))) delete replayProgress[file];
+      else if (replay) replay.dev = stat.dev;
       const wasReplayed = (stamp: number, offset: number) => !velocityOnly && !options.backfill && Boolean(replayProgress[file]?.windows.some(window => stamp >= window.start && stamp < window.end && offset <= window.offset));
       // Older saved states have hour fallback totals but no velocity ledger.
       // Reconstruct that ledger once from the already-consumed prefix, never
@@ -680,7 +681,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
       // Archived files are immutable in ordinary passes; avoid decoding them
       // again when their source metadata has not changed. A velocity replay
       // deliberately decodes each file for its bounded window.
-      if (compressed && !velocityOnly && tracked.offset > 0 && !reset && stat.size === tracked.size && stat.mtimeMs === tracked.mtime) { remember(tracked.mtime); continue; }
+      if (compressed && !velocityOnly && tracked.offset > 0 && !reset && stat.size === tracked.size && stat.mtimeMs === tracked.mtime) { tracked.dev = stat.dev; remember(tracked.mtime); continue; }
       let sourcePath = file, sourceSize = stat.size, cleanup = () => {};
       if (compressed) { const decoded = materializeZstd(file); sourcePath = decoded.path; sourceSize = decoded.size; cleanup = decoded.cleanup; }
       if (prefix?.file === file) sourceSize = Math.min(sourceSize, prefix.end);
@@ -709,7 +710,7 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
           }
         };
         flushStaleAg();
-        if (tracked.offset === sourceSize && !velocityOnly) { remember(tracked.mtime); continue; }
+        if (tracked.offset === sourceSize && !velocityOnly) { tracked.dev = stat.dev; remember(tracked.mtime); continue; }
         const from = tracked.offset;
         // A prior reader could persist the copied parent as its own parent.
         // On the next append, recover only the identity of that file's owner.
@@ -908,10 +909,10 @@ function scanSource(options: Options, prefix?: { file: string; end: number }): {
         tracked.offset = result.offset; stats.bytesRead += result.bytes; ledger.note(root.tool, file, result.bytes, from, fresh ? 'new' : reset ? 'reset' : 'append');
         if (velocityOnly) {
           const normal = retainedState.files[file];
-          if (!normal || normal.dev !== stat.dev || normal.ino !== stat.ino || normal.offset < result.offset) {
+          if (!normal || !sameDevice(normal.dev, stat.dev) || normal.ino !== stat.ino || normal.offset < result.offset) {
             const previous = replayProgress[file];
             let start = startHour, end = endHour;
-            const windows = (previous?.dev === stat.dev && previous.ino === stat.ino ? previous.windows : []).filter(window => {
+            const windows = (previous && sameDevice(previous.dev, stat.dev) && previous.ino === stat.ino ? previous.windows : []).filter(window => {
               if (window.offset === result.offset && window.start <= end && window.end >= start) { start = Math.min(start, window.start); end = Math.max(end, window.end); return false; }
               return true;
             });
