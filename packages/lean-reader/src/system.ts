@@ -28,6 +28,53 @@ export function readState(file: string): State {
     if (![1, 2, 3, 4].includes(state!.version) || !state!.files || !state!.hours || !state!.seen || !state!.pending || !state!.sessions || !state!.seats) throw new Error('invalid_state');
     if (state!.version === 4) attachSdkStore(state!, file);
     state!.velocity ??= {}; state!.velocityPending ??= {};
+    // Pre-upgrade states lack per-row observation timestamps; stamp legacy
+    // pending rows at epoch 0 (1970-01-01T00:00:00.000Z) so upgrade retries
+    // always order before any post-upgrade confirmation regardless of clock skew,
+    // while new post-upgrade scans advance normally from `now`.
+    if (state!.lastObservedMs === undefined) {
+      let backfilled = false;
+      for (const key of Object.keys(state!.pending)) {
+        if (state!.pendingAt?.[key] === undefined) { (state!.pendingAt ??= {})[key] = 0; backfilled = true; }
+      }
+      for (const key of Object.keys(state!.velocityPending)) {
+        if (state!.velocityPendingAt?.[key] === undefined) { (state!.velocityPendingAt ??= {})[key] = 0; backfilled = true; }
+      }
+      if (backfilled) state!.lastObservedMs = 0;
+    }
+    // Pre-R28 persisted checkpoints recorded explicit token_usage_record hours
+    // in file.fallback / file.reconciledFallback after context.records became
+    // true. Strip that explicit-record pollution on load so partial backfills
+    // never erase out-of-window explicit hours.
+    for (const tracked of Object.values(state!.files)) {
+      if (tracked?.context?.records) {
+        const ownSession = tracked.context.session;
+        const matchesOwn = (sk: string | undefined) => !ownSession || !sk || sk === ownSession;
+        if (tracked.fallback) {
+          for (const k of Object.keys(tracked.fallback)) {
+            if (matchesOwn(state!.hours[k]?.sessionKey)) delete tracked.fallback[k];
+          }
+        }
+        if (tracked.reconciledFallback) {
+          for (const [fk, rec] of Object.entries(tracked.reconciledFallback)) {
+            if (matchesOwn(state!.reconciledHours?.[fk]?.row.sessionKey ?? state!.hours[rec.toKey]?.sessionKey)) delete tracked.reconciledFallback[fk];
+          }
+          if (!Object.keys(tracked.reconciledFallback).length) delete tracked.reconciledFallback;
+        }
+        if (tracked.velocityFallback) {
+          for (const [k, fb] of Object.entries(tracked.velocityFallback)) {
+            if (matchesOwn(fb.sessionKey)) delete tracked.velocityFallback[k];
+          }
+          if (!Object.keys(tracked.velocityFallback).length) { delete tracked.velocityFallback; delete tracked.fallbackLastReplyAt; }
+        }
+        if (tracked.reconciledVelocityFallback) {
+          for (const [fk, rec] of Object.entries(tracked.reconciledVelocityFallback)) {
+            if (matchesOwn(rec.counts.sessionKey)) delete tracked.reconciledVelocityFallback[fk];
+          }
+          if (!Object.keys(tracked.reconciledVelocityFallback).length) delete tracked.reconciledVelocityFallback;
+        }
+      }
+    }
     return state!;
   } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return emptyState(); throw new Error('invalid_state'); }
 }

@@ -30,9 +30,21 @@ export class Seen {
   private buckets: Record<string, string>;
   private decoded = new Map<string, Buffer>();
   private added = new Map<string, number>();
-  constructor(private state: State, private field: 'seen' | 'evidenceSeen', private packedField: 'seenPacked' | 'evidenceSeenPacked', cutoff: number) {
+  constructor(
+    private state: {
+      seen?: Record<string, number>;
+      evidenceSeen?: Record<string, number>;
+      velocitySeen?: Record<string, number>;
+      seenPacked?: Record<string, string>;
+      evidenceSeenPacked?: Record<string, string>;
+      velocitySeenPacked?: Record<string, string>;
+    },
+    private field: 'seen' | 'evidenceSeen' | 'velocitySeen',
+    private packedField: 'seenPacked' | 'evidenceSeenPacked' | 'velocitySeenPacked',
+    cutoff: number,
+  ) {
     this.buckets = state[packedField] ?? {};
-    for (const [id, hour] of Object.entries(state[field] ?? {})) this.added.set(id, hour);
+    for (const [id, hour] of Object.entries(state[field] ?? {})) this.added.set(id.slice(0, WIDTH * 2), hour);
     state[field] = {};
     this.remove(hour => hour * 3_600_000 < cutoff);
   }
@@ -48,8 +60,9 @@ export class Seen {
     return data;
   }
   has(id: string): boolean {
-    if (this.added.has(id)) return true;
-    const key = Buffer.from(id, 'hex');
+    const norm = id.slice(0, WIDTH * 2);
+    if (this.added.has(norm)) return true;
+    const key = Buffer.from(norm, 'hex');
     for (const hour in this.buckets) {
       const data = this.buffer(hour);
       let low = 0, high = data.length / WIDTH - 1;
@@ -62,10 +75,34 @@ export class Seen {
     }
     return false;
   }
-  add(id: string, hour: number) { this.added.set(id, hour); }
+  add(id: string, hour: number) { this.added.set(id.slice(0, WIDTH * 2), hour); }
+  hasHour(hour: number): boolean {
+    if (this.buckets[String(hour)]?.length) return true;
+    for (const h of this.added.values()) if (h === hour) return true;
+    return false;
+  }
   remove(predicate: (hour: number) => boolean) {
     for (const [id, hour] of this.added) if (predicate(hour)) this.added.delete(id);
     for (const hour in this.buckets) if (predicate(Number(hour))) { delete this.buckets[hour]; this.decoded.delete(hour); }
+  }
+  removeIf(predicate: (id: string) => boolean) {
+    for (const id of [...this.added.keys()]) if (predicate(id)) this.added.delete(id);
+    for (const hour of Object.keys(this.buckets)) {
+      const data = this.buffer(hour);
+      const kept: Buffer[] = [];
+      for (let at = 0; at < data.length; at += WIDTH) {
+        const slice = data.subarray(at, at + WIDTH);
+        if (!predicate(slice.toString('hex'))) kept.push(slice);
+      }
+      if (!kept.length) {
+        delete this.buckets[hour];
+        this.decoded.delete(hour);
+      } else if (kept.length * WIDTH < data.length) {
+        const next = Buffer.concat(kept);
+        this.buckets[hour] = next.toString('base64');
+        this.decoded.set(hour, next);
+      }
+    }
   }
   finish() {
     const groups = new Map<string, string[]>();
@@ -75,11 +112,19 @@ export class Seen {
       let old = 0, index = 0, write = 0;
       while (old < data.length || index < ids.length) {
         const key = index < ids.length ? Buffer.from(ids[index], 'hex') : null;
-        if (old < data.length && (!key || data.compare(key, 0, WIDTH, old, old + WIDTH) < 0)) { data.copy(next, write, old, old + WIDTH); old += WIDTH; }
-        else { key!.copy(next, write, 0, WIDTH); index++; }
-        write += WIDTH;
+        if (old < data.length && key) {
+          const cmp = data.compare(key, 0, WIDTH, old, old + WIDTH);
+          if (cmp < 0) { data.copy(next, write, old, old + WIDTH); old += WIDTH; write += WIDTH; }
+          else if (cmp > 0) { key.copy(next, write, 0, WIDTH); index++; write += WIDTH; }
+          else { data.copy(next, write, old, old + WIDTH); old += WIDTH; index++; write += WIDTH; }
+        } else if (old < data.length) {
+          data.copy(next, write, old, old + WIDTH); old += WIDTH; write += WIDTH;
+        } else {
+          key!.copy(next, write, 0, WIDTH); index++; write += WIDTH;
+        }
       }
-      this.buckets[hour] = next.toString('base64'); this.decoded.set(hour, next);
+      const packed = write === next.length ? next : next.subarray(0, write);
+      this.buckets[hour] = packed.toString('base64'); this.decoded.set(hour, packed);
     }
     this.added.clear();
     this.state[this.field] = {};

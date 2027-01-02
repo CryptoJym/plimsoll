@@ -52,16 +52,20 @@ function receipt(upload: Upload, config: Config, snapshot: SessionSnapshot): str
 export function makeBatches(state: State, tenantId: string, now: number, config: Config = {}, velocityOnly = false, acknowledged?: Set<string>): Batch[] {
   const result: Batch[] = [];
   const includeVelocity = velocityOnly || config.sendVelocity === true;
-  const empty = (): Batch => ({ body: { schema: 'plimsoll.lean.usage.v1', tenantId, reader: readerInfo(), sentAt: new Date(now).toISOString(), hours: [], sessions: [], seats: [] }, keys: [], velocityKeys: [], sdkKeys: [] });
-  let batch = empty(), bytes = Buffer.byteLength(JSON.stringify(batch.body));
-  const flush = () => {
+  const empty = (sentAtMs = now): Batch => ({ body: { schema: 'plimsoll.lean.usage.v1', tenantId, reader: readerInfo(), sentAt: new Date(sentAtMs).toISOString(), hours: [], sessions: [], seats: [] }, keys: [], velocityKeys: [], sdkKeys: [] });
+  let batch = empty(), bytes = Buffer.byteLength(JSON.stringify(batch.body)), batchObservedAt: number | undefined;
+  const flush = (nextObservedAt = now) => {
     if (batch.body.hours.length || batch.body.sessions.length || batch.body.seats.length || batch.body.velocity?.length) {
       result.push(batch);
-      batch = empty();
+      batch = empty(nextObservedAt);
+      bytes = Buffer.byteLength(JSON.stringify(batch.body));
+      batchObservedAt = undefined;
+    } else if (nextObservedAt !== now) {
+      batch.body.sentAt = new Date(nextObservedAt).toISOString();
       bytes = Buffer.byteLength(JSON.stringify(batch.body));
     }
   };
-  const append = (kind: 'hours' | 'sessions' | 'seats' | 'velocity', value: any, key?: string) => {
+  const append = (kind: 'hours' | 'sessions' | 'seats' | 'velocity', value: any, key?: string, observedAt?: number) => {
     const original = value;
     value = Object.fromEntries(wireFields[kind].map(field => [field, original[field]]));
     if (kind === 'sessions' && config.sendEvidence === true) {
@@ -72,11 +76,62 @@ export function makeBatches(state: State, tenantId: string, now: number, config:
     if (kind === 'velocity' && !batch.body.velocity) batch.body.velocity = [];
     const n = Buffer.byteLength(JSON.stringify(value)) + 1, limit = kind === 'hours' ? 2000 : kind === 'sessions' ? 500 : kind === 'velocity' ? 200 : 50;
     const current = kind === 'velocity' ? (batch.body.velocity ?? []) : batch.body[kind];
-    if (current.length >= limit || bytes + n > MAX_BODY) { result.push(batch); batch = empty(); bytes = Buffer.byteLength(JSON.stringify(batch.body)); if (kind === 'velocity') batch.body.velocity = []; }
+    if (current.length >= limit || bytes + n > MAX_BODY) {
+      const stamp = observedAt ?? batchObservedAt ?? now;
+      result.push(batch);
+      batch = empty(stamp);
+      bytes = Buffer.byteLength(JSON.stringify(batch.body));
+      batchObservedAt = observedAt ?? batchObservedAt;
+      if (kind === 'velocity') batch.body.velocity = [];
+    }
     if (bytes + n > MAX_BODY) throw new Error('row_too_large');
     batch.body[kind]!.push(value); if (key && kind === 'velocity') batch.velocityKeys.push(key); else if (key) batch.keys.push(key); bytes += n;
   };
-  if (!velocityOnly) for (const key of Object.keys(state.pending)) if (state.hours[key]) append('hours', state.hours[key], key);
+  const rowObservedAt = (kind: 'hours' | 'velocity', key: string) => {
+    if (kind === 'velocity') {
+      const a = state.velocityPendingAt?.[key];
+      const b = state.velocityReplays?.['__velocity_rebuilt__']?.pendingAt?.[key];
+      const vals = [a, b].filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      return vals.length ? Math.max(...vals) : 0;
+    }
+    const v = state.pendingAt?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : 0;
+  };
+  const appendGrouped = (kind: 'hours' | 'velocity', entries: { key: string; value: any }[]) => {
+    const groups = new Map<string, { key: string; value: any }[]>();
+    for (const entry of entries) {
+      const groupKey = JSON.stringify([entry.value.tool, entry.value.accountKey, entry.value.sessionKey, entry.value.hour]);
+      let group = groups.get(groupKey);
+      if (!group) groups.set(groupKey, group = []);
+      group.push(entry);
+    }
+    const limit = kind === 'hours' ? 2000 : 200;
+    for (const group of groups.values()) {
+      const groupObservedAt = group.reduce((max, { key }) => Math.max(max, rowObservedAt(kind, key)), -Infinity);
+      const stamp = Number.isFinite(groupObservedAt) ? groupObservedAt : now;
+      const sizes = group.map(({ value }) =>
+        Buffer.byteLength(JSON.stringify(Object.fromEntries(wireFields[kind].map(field => [field, value[field]])))) + 1);
+      const groupBytes = sizes.reduce((sum, n) => sum + n, 0);
+      const current = kind === 'velocity' ? (batch.body.velocity ?? []) : batch.body[kind];
+      // Keep rows sharing the same (tool, accountKey, sessionKey, hour) inside
+      // one HTTP batch so model reconciliations and retractions ([unknown, A=0, B])
+      // are never split across batch boundaries, while preserving distinct scan
+      // observation timestamps so regenerated retries never forge newer sentAt.
+      if (current.length > 0 && ((batchObservedAt !== undefined && batchObservedAt !== stamp) || (group.length <= limit && (current.length + group.length > limit || bytes + groupBytes > MAX_BODY)))) {
+        flush(stamp);
+      } else if (current.length === 0 && batchObservedAt === undefined) {
+        batch.body.sentAt = new Date(stamp).toISOString();
+        bytes = Buffer.byteLength(JSON.stringify(batch.body));
+      }
+      batchObservedAt = stamp;
+      for (const { key, value } of group) append(kind, value, key, stamp);
+    }
+  };
+  if (!velocityOnly) {
+    const pendingHours: { key: string; value: any }[] = [];
+    for (const key of Object.keys(state.pending)) if (state.hours[key]) pendingHours.push({ key, value: state.hours[key] });
+    appendGrouped('hours', pendingHours);
+  }
   if (!velocityOnly && state.metadataPending) {
     for (const session of Object.values(state.sessions)) {
       if (!acknowledged || !acknowledged.has(sessionHash(session))) append('sessions', session);
@@ -102,7 +157,11 @@ export function makeBatches(state: State, tenantId: string, now: number, config:
   } else if (hasVelocity) {
     flush();
   }
-  if (includeVelocity) for (const key of Object.keys(state.velocityPending ?? {})) if (state.velocity[key]) append('velocity', state.velocity[key], key);
+  if (includeVelocity) {
+    const pendingVelocity: { key: string; value: any }[] = [];
+    for (const key of Object.keys(state.velocityPending ?? {})) if (state.velocity[key]) pendingVelocity.push({ key, value: state.velocity[key] });
+    appendGrouped('velocity', pendingVelocity);
+  }
   flush();
   return result;
 }
@@ -203,8 +262,16 @@ export async function sendPending(state: State, config: Config, options: { home:
           }
         } catch { /* Observation never affects delivery. */ }
       }
-      for (const key of batch.keys) delete state.pending[key];
-      for (const key of batch.velocityKeys) delete state.velocityPending[key];
+      for (const key of batch.keys) { delete state.pending[key]; if (state.pendingAt) delete state.pendingAt[key]; }
+      const replayPendingAt = state.velocityReplays?.['__velocity_rebuilt__']?.pendingAt;
+      for (const key of batch.velocityKeys) {
+        delete state.velocityPending[key];
+        if (state.velocityPendingAt) delete state.velocityPendingAt[key];
+        if (replayPendingAt) delete replayPendingAt[key];
+      }
+      if (state.pendingAt && !Object.keys(state.pendingAt).length) delete state.pendingAt;
+      if (state.velocityPendingAt && !Object.keys(state.velocityPendingAt).length) delete state.velocityPendingAt;
+      if (replayPendingAt && !Object.keys(replayPendingAt).length) delete state.velocityReplays!['__velocity_rebuilt__']!.pendingAt;
       for (const [day, id] of batch.sdkKeys) {
         const row = sdkGet(state, day, id)!; row[6] = false; sdkPut(state, day, id, row);
       }

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 // Only these leaves survive projection of an oversized record. Prompts,
 // instructions and tool outputs never become part of the projection.
 const paths = [
-  'type', 'timestamp', 'sessionId', 'cwd', 'requestId', 'uuid', 'ordinal', 'summary', 'entrypoint', 'perTurnEffort', 'effort',
+  'type', 'timestamp', 'sessionId', 'thread_id', 'session_id', 'cwd', 'requestId', 'uuid', 'ordinal', 'summary', 'entrypoint', 'perTurnEffort', 'effort',
   'parentSessionId', 'parentSessionKey', 'parent_session_id',
   'created_at', 'step_index', 'model', 'input_tokens', 'output_tokens', 'cache_read_tokens',
   'tool_calls[].name', 'tool_calls[].args.Path', 'tool_calls[].args.Cwd', 'tool_calls[].args.DirectoryPath', 'tool_calls[].args.TargetFile',
@@ -11,8 +11,8 @@ const paths = [
   ...['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'].map(k => `message.usage.${k}`),
   ...['type', 'model', 'input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'].map(k => `message.usage.iterations[].${k}`),
   'message.usage.service_tier', 'message.usage.output_tokens_details.thinking_tokens',
-  ...['type', 'cwd', 'id', 'session_id', 'creator_account_id', 'model', 'response_id', 'turn_id', 'originator', 'source', 'thread_source', 'parent_thread_id', 'parent_session_id', 'parentSessionKey', 'entrypoint', 'effort', 'reasoning_effort', 'service_tier', 'duration_ms', 'time_to_first_token_ms', 'role', 'name'].map(k => `payload.${k}`),
-  'payload.thread_settings.service_tier', 'payload.thread_settings.reasoning_effort',
+  ...['type', 'cwd', 'id', 'thread_id', 'session_id', 'creator_account_id', 'model', 'response_id', 'turn_id', 'originator', 'source', 'thread_source', 'parent_thread_id', 'parent_session_id', 'parentSessionKey', 'entrypoint', 'effort', 'reasoning_effort', 'service_tier', 'duration_ms', 'time_to_first_token_ms', 'role', 'name'].map(k => `payload.${k}`),
+  'payload.thread_settings.model', 'payload.thread_settings.service_tier', 'payload.thread_settings.reasoning_effort',
   'payload.session_meta.originator', 'payload.session_meta.parent_thread_id',
   'payload.base_instructions.provenance.model',
   ...['input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens', 'reasoning_output_tokens', 'total_tokens'].flatMap(k => [`payload.usage.${k}`, `payload.info.total_token_usage.${k}`]),
@@ -221,7 +221,7 @@ class Projection {
 const LIMIT = 1024 * 1024;
 const GENERIC_LIMIT = 64 * 1024;
 const buffer = Buffer.allocUnsafe(64 * 1024);
-export function readLines(file: string, offset: number, end: number, visit: (record: Record<string, any>, offset: number) => void | boolean, evidence = false, selectedPaths?: readonly string[], deadline?: number): { offset: number; bytes: number } {
+export function readLines(file: string, offset: number, end: number, visit: (record: Record<string, any>, offset: number, lineStart: number) => void | boolean, evidence = false, selectedPaths?: readonly string[], deadline?: number): { offset: number; bytes: number } {
   const fd = fs.openSync(file, 'r');
   const selected = selectedPaths ? selection(selectedPaths) : undefined;
   let position = offset, committed = offset, size = 0, chunks: Buffer[] = [];
@@ -269,8 +269,9 @@ export function readLines(file: string, offset: number, end: number, visit: (rec
             try { record = JSON.parse(text); } catch { /* An invalid line is not usage. */ }
           }
         }
+        const lineStart = committed;
         committed = position + newline + 1;
-        if (record && typeof record === 'object' && !Array.isArray(record) && visit(record, committed) === false) return { offset: committed, bytes: committed - offset };
+        if (record && typeof record === 'object' && !Array.isArray(record) && visit(record, committed, lineStart) === false) return { offset: committed, bytes: committed - offset };
         chunks = []; size = 0; projector = null; decoder = null; dropped = false; start = newline + 1;
       }
       consume(buffer.subarray(start, n)); position += n;

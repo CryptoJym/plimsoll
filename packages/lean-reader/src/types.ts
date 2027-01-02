@@ -6,10 +6,35 @@ export type RepoTouch = { name: string; events: number };
 export type ActionKind = 'edit' | 'shell' | 'read' | 'search' | 'web' | 'browser' | 'mcp' | 'agent' | 'other';
 export type Actions = Record<ActionKind, number>;
 export type Session = { tool: Tool; sessionKey: string; title: string | null; folderLabel: string | null; projectHint: string | null; firstSeen: string; lastSeen: string; gitBranch?: string | null; reposTouched?: RepoTouch[]; parentSessionKey?: string | null; entrypoint?: string | null; actions?: Actions | null };
-export type EvidenceContext = { parentSessionKey?: string | null; ancestorHeader?: string; cwd: string; session: string; gitBranch?: string | null; time?: number };
+export type EvidenceContext = { parentSessionKey?: string | null; ancestorHeader?: string; ancestorHeaders?: string[]; cwd: string; session: string; gitBranch?: string | null; time?: number };
 export type Seat = { tool: Tool; accountKey: string; plan: string | null; usedPercent: number | null; windowMinutes: number | null; resetsAt: string | null; creditsBalance: string | null; observedAt: string };
-export type Context = { ancestorHeader?: string; model: string; cwd: string; session: string; account: string; title: string | null; previous?: Record<string, number>; records: boolean; tier?: string; effort?: string; lastInputAt?: number; lastReplyAt?: number; parentSessionKey?: string | null; entrypoint?: string | null; actions?: Actions; pendingAg?: PendingAg };
-export type FileState = { dev: number; ino: number; size: number; offset: number; mtime: number; context: Context; fallback: Record<string, Counts>; velocityFallback?: Record<string, Velocity>; fallbackLastReplyAt?: number; evidenceOffset?: number; evidenceContext?: EvidenceContext };
+export type SavedSessionContext = {
+  model: string; cwd: string; account: string; title: string | null;
+  previous?: Record<string, number>; records: boolean;
+  tier?: string; effort?: string; lastInputAt?: number; lastReplyAt?: number; actions?: Actions;
+  parentSessionKey?: string | null; ancestorHeader?: string; ancestorHeaders?: string[]; entrypoint?: string | null; turnId?: string | null;
+};
+export type Context = { ancestorHeader?: string; ancestorHeaders?: string[]; model: string; cwd: string; session: string; account: string; title: string | null; previous?: Record<string, number>; records: boolean; tier?: string; effort?: string; lastInputAt?: number; lastReplyAt?: number; parentSessionKey?: string | null; entrypoint?: string | null; turnId?: string | null; actions?: Actions; pendingAg?: PendingAg; sessionSaved?: Record<string, SavedSessionContext> };
+export type ReconciledHour = { fromKey: string; toKey: string; model: string; counts: Counts; row: Omit<Hour, keyof Counts> };
+export type ReconciledVelocity = {
+  fromKey: string; toKey: string; model: string; effort: string;
+  counts: Velocity;
+  row: Pick<Velocity, 'hour' | 'tool' | 'accountKey' | 'model' | 'sessionKey' | 'tier' | 'effort'>;
+};
+export type SessionFallback = {
+  fallback: Record<string, Counts>;
+  velocityFallback?: Record<string, Velocity>;
+  fallbackLastReplyAt?: number;
+  reconciledFallback?: Record<string, { toKey: string; counts: Counts }>;
+  reconciledVelocityFallback?: Record<string, { toKey: string; counts: Velocity }>;
+};
+export type FileState = {
+  dev: number; ino: number; size: number; offset: number; mtime: number; context: Context;
+  fallback: Record<string, Counts>; velocityFallback?: Record<string, Velocity>; fallbackLastReplyAt?: number;
+  reconciledFallback?: Record<string, { toKey: string; counts: Counts }>;
+  reconciledVelocityFallback?: Record<string, { toKey: string; counts: Velocity }>;
+  evidenceOffset?: number; evidenceContext?: EvidenceContext;
+};
 // Glob roots retain compact UTC-day/session totals and separately pruned cursors.
 export type SdkCursor = [dev: number, ino: number, size: number, offset: number, mtime: number];
 // A plain cursor that left the window: the file was read to its end. Claude's
@@ -31,8 +56,31 @@ export type State = {
   settled?: Record<string, SettledCursor>;
   version: 1 | 2 | 3 | 4; files: Record<string, FileState>; hours: Record<string, Hour>; velocity: Record<string, Velocity>; seen: Record<string, number>;
   velocityPending: Record<string, boolean>;
-  velocityReplays?: Record<string, { dev: number; ino: number; windows: { start: number; end: number; offset: number }[] }>;
+  velocityReplays?: Record<string, {
+    dev: number; ino: number;
+    windows: { start: number; end: number; offset: number }[];
+    reconciled?: Record<string, ReconciledVelocity>;
+    pendingAt?: Record<string, number>;
+    lastObservedMs?: number;
+    seenPacked?: Record<string, string>;
+    velocityFallback?: Record<string, SessionFallback>;
+    retractedFallback?: Record<string, number>;
+    sessionRecords?: Record<string, number[]>;
+  }>;
+  sessionModels?: Record<string, string[]>;
+  sessionFallback?: Record<string, SessionFallback>;
+  sessionRecords?: Record<string, number[] | true>;
+  velocitySessionRecords?: Record<string, number[]>;
+  seenFormat?: 2 | 3 | 4;
+  legacyFallbackFiles?: Record<string, string[]>;
+  legacyCodexSessions?: string[];
+  legacyExplicitFiles?: string[];
+  reconciledHours?: Record<string, ReconciledHour>;
+  reconciledVelocity?: Record<string, ReconciledVelocity>;
   sessions: Record<string, Session>; seats: Record<string, Seat>; pending: Record<string, boolean>;
+  pendingAt?: Record<string, number>;
+  velocityPendingAt?: Record<string, number>;
+  lastObservedMs?: number;
   evidence?: Record<string, { repos: RepoTouch[]; gitBranch: string | null; branchAt: number; lastSeen: number }>;
   evidenceSeen?: Record<string, number>;
   seenPacked?: Record<string, string>; evidenceSeenPacked?: Record<string, string>;
